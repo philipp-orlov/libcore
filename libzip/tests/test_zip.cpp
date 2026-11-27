@@ -1,0 +1,84 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+// zip::Stream and the one-shot forms: round trips in each format, streaming in pieces, several gzip members, a
+// cap that stops a bomb, corrupt input, CRC-32.
+#include <random>
+#include <string>
+
+#include "mini_test.hpp"
+#include "zip/zip.hpp"
+
+TEST(roundTripsInEachFormat)
+{
+    std::string text;
+    for (int i = 0; i < 20000; ++i)
+        text += "line " + std::to_string(i % 97) + "\n";
+    std::mt19937 rng(7);
+    std::string random(100000, '\0');
+    for (char& c : random)
+        c = char(rng());
+    for (const std::string* data : {&text, &random}) {
+        for (zip::Format f : {zip::Format::Zlib, zip::Format::Gzip, zip::Format::Raw}) {
+            std::string z, back;
+            CHECK(zip::deflate(f, *data, z) == zip::Status::Ok);
+            CHECK(zip::inflate(f, z, back) == zip::Status::Ok);
+            CHECK(back == *data);
+            if (f != zip::Format::Raw) {
+                back.clear();
+                CHECK(zip::inflate(zip::Format::Auto, z, back) == zip::Status::Ok);
+                CHECK(back == *data);
+            }
+        }
+    }
+    std::string z, back;
+    CHECK(zip::deflate(zip::Format::Gzip, "", z) == zip::Status::Ok);
+    CHECK(zip::inflate(zip::Format::Gzip, z, back) == zip::Status::Ok);
+    CHECK(back.empty());
+}
+
+TEST(streamingInPiecesAndSeveralMembers)
+{
+    std::string text(300000, 'a');
+    for (std::size_t i = 0; i < text.size(); i += 7)
+        text[i] = char('a' + i % 26);
+    auto d = zip::Stream::deflater(zip::Format::Gzip);
+    std::string z;
+    for (std::size_t i = 0; i < text.size(); i += 1000)
+        CHECK(d->write(text.data() + i, 1000, zip::Flush::None, z) == zip::Status::Ok);
+    CHECK(d->write(nullptr, 0, zip::Flush::Finish, z) == zip::Status::End);
+    auto inf = zip::Stream::inflater(zip::Format::Gzip);
+    std::string back;
+    zip::Status st = zip::Status::Ok;
+    for (std::size_t i = 0; i < z.size() && st == zip::Status::Ok; i += 333)
+        st = inf->write(z.data() + i, std::min<std::size_t>(333, z.size() - i), zip::Flush::None, back);
+    CHECK(st == zip::Status::End);
+    CHECK(back == text);
+    std::string a, b, joined;
+    zip::deflate(zip::Format::Gzip, "first ", a);
+    zip::deflate(zip::Format::Gzip, "second", b);
+    CHECK(zip::inflate(zip::Format::Gzip, a + b, joined) == zip::Status::Ok);
+    CHECK_EQ(joined, std::string("first second"));
+}
+
+TEST(capAndCorruptInput)
+{
+    std::string bomb, out;
+    zip::deflate(zip::Format::Gzip, std::string(10 << 20, '\0'), bomb);
+    zip::Options o;
+    o.maxOutput = 1 << 20;
+    CHECK(zip::inflate(zip::Format::Gzip, bomb, out, o) == zip::Status::TooLarge);
+    CHECK(out.size() <= (std::size_t(1) << 20) + 65536);
+    out.clear();
+    const char* message = nullptr;
+    CHECK(zip::inflate(zip::Format::Zlib, "not zlib data", out, {}, &message) == zip::Status::Error);
+    CHECK(message && *message);
+    std::string z;
+    zip::deflate(zip::Format::Zlib, "truncated stream here", z);
+    out.clear();
+    CHECK(zip::inflate(zip::Format::Zlib, z.substr(0, z.size() - 3), out) == zip::Status::Error);
+    CHECK_EQ(zip::crc32("hello"), std::uint32_t(0x3610a686));
+    CHECK_EQ(zip::crc32("lo", zip::crc32("hel")), std::uint32_t(0x3610a686));
+}
+
+int main() { return tst::runAll("zip"); }
