@@ -164,6 +164,8 @@ public:
     // lifetime of the listener (it re-arms itself automatically).
     void asyncAccept(AcceptCallback onAccept);
     void close();
+    // The port the socket is bound to: the one the system chose when port 0 was asked. 0 once closed.
+    uint16_t localPort() const;
 
     struct Impl;
     Impl* impl() { return impl_.get(); }

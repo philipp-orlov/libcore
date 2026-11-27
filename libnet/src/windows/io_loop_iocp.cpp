@@ -779,6 +779,19 @@ void TcpListener::close()
     impl_->fd = kInvalidSocket;
 }
 
+uint16_t TcpListener::localPort() const
+{
+    if (!impl_ || impl_->fd == kInvalidSocket)
+        return 0;
+    sockaddr_storage address{};
+    socklen_t length = sizeof address;
+    if (::getsockname(impl_->fd, reinterpret_cast<sockaddr*>(&address), &length) != 0)
+        return 0;
+    if (address.ss_family == AF_INET6)
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(&address)->sin6_port);
+    return ntohs(reinterpret_cast<const sockaddr_in*>(&address)->sin_port);
+}
+
 // FdWatcher: not implemented for the IOCP loop yet.
 struct FdWatcher::Impl
 {
