@@ -25,7 +25,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 else()
     set(CORE_SUBDIR_OPTIONS EXCLUDE_FROM_ALL)
 endif()
-foreach(component base sys mem sched log tar zip cfg schema json hw dev net bench)
+foreach(component base sys mem sched log tar zip pass cfg schema json hw dev net bench)
     add_subdirectory(lib${component} ${CORE_SUBDIR_OPTIONS})
 endforeach()
 
