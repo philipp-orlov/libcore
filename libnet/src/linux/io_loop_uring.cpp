@@ -126,6 +126,7 @@ struct IoLoop::Impl
     int wakeupFd = -1;
     uint64_t wakeupValue = 0;
     std::atomic<bool> started{false};
+    bool roundsSetUp = false;  // the buffer group and the wakeup read, given with the first round
     // True only while the loop thread is, or is about to be, blocked in
     // the wait: the one state in which a poster has to write the eventfd.
     std::atomic<bool> sleeping{false};
@@ -380,6 +381,12 @@ void IoLoop::run()
 {
     if (impl_->started.exchange(true))
         throw std::logic_error("IoLoop::run may only be called once");
+    runWhile(nullptr);
+}
+
+void IoLoop::runWhile(const std::function<bool()>& keepGoing)
+{
+    impl_->started.store(true);
 
     impl_->loopThreadId = std::this_thread::get_id();
     if (impl_->ringDisabled) {
@@ -394,10 +401,13 @@ void IoLoop::run()
     // order and providing buffers completes on the spot. (Its completion is
     // dispatched like any other -- an accept for a connection already in the
     // backlog may well complete first.)
-    impl_->provideBuffers(0, kProvidedBuffers);
-    impl_->armWakeup();
+    if (!impl_->roundsSetUp) {
+        impl_->roundsSetUp = true;
+        impl_->provideBuffers(0, kProvidedBuffers);
+        impl_->armWakeup();
+    }
 
-    while (!impl_->tasks.closed() || impl_->tasks.hasPending()) {
+    while ((!impl_->tasks.closed() || impl_->tasks.hasPending()) && (!keepGoing || keepGoing())) {
         if (!impl_->starved.empty()) {
             // Buffers returned during the last round go to the kernel with
             // this round's submission, ahead of these retries.

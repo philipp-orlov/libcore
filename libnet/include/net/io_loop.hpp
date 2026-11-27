@@ -53,6 +53,10 @@ public:
     // Blocks, processing I/O events until stop() is called from any thread.
     void run();
     void stop();
+    // Processes rounds of events while keepGoing() is true at the start of a round, then returns; may be called again,
+    // on the same thread, for as long as stop() has not been called. For an owner that decides from its own state when
+    // the loop is done (a runtime whose program has no more work), without closing the loop.
+    void runWhile(const std::function<bool()>& keepGoing);
 
     // Number of completed dispatch rounds (one per wait for events). Only
     // meaningful on the loop's own thread. Lets an owner tell whether an

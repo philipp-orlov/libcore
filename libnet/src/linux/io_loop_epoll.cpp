@@ -284,11 +284,17 @@ void IoLoop::run()
 {
     if (impl_->started.exchange(true))
         throw std::logic_error("IoLoop::run may only be called once");
+    runWhile(nullptr);
+}
+
+void IoLoop::runWhile(const std::function<bool()>& keepGoing)
+{
+    impl_->started.store(true);
 
     impl_->loopThreadId = std::this_thread::get_id();
     std::vector<epoll_event> events(1024);
 
-    while (!impl_->tasks.closed() || impl_->tasks.hasPending()) {
+    while ((!impl_->tasks.closed() || impl_->tasks.hasPending()) && (!keepGoing || keepGoing())) {
         impl_->sleeping.store(true);
         // Consulted after `sleeping` is raised -- see Impl::wakeUp.
         const int timeoutMs =
