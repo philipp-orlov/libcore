@@ -1,0 +1,105 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+// sys::spawnChild and sys::runChild: pipes, environment, directory, exit codes, signals, timeouts.
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <string>
+
+#include "mini_test.hpp"
+#include "sys/child.hpp"
+
+namespace {
+
+sys::SpawnOptions shell(const std::string& script)
+{
+    sys::SpawnOptions o;
+    o.argv = {"sh", "-c", script};
+    o.stdio[0] = o.stdio[1] = o.stdio[2] = sys::SpawnOptions::Stdio::Pipe;
+    return o;
+}
+
+}  // namespace
+
+TEST(runCollectsOutputAndExitCode)
+{
+    sys::RunResult r;
+    CHECK_EQ(sys::runChild(shell("echo out; echo err >&2; exit 3"), {}, std::chrono::milliseconds(0), 0, SIGTERM, r), 0);
+    CHECK_EQ(r.out, std::string("out\n"));
+    CHECK_EQ(r.err, std::string("err\n"));
+    CHECK(r.status.exited);
+    CHECK_EQ(r.status.exitCode, 3);
+}
+
+TEST(runFeedsLargeInputWithoutDeadlock)
+{
+    std::string big(10 << 20, 'x');
+    sys::RunResult r;
+    CHECK_EQ(sys::runChild(shell("cat"), big, std::chrono::milliseconds(0), 0, SIGTERM, r), 0);
+    CHECK_EQ(r.out.size(), big.size());
+    CHECK_EQ(r.status.exitCode, 0);
+}
+
+TEST(environmentAndDirectory)
+{
+    sys::SpawnOptions o = shell("echo $FOO:$(pwd)");
+    o.env = {"FOO=bar"};
+    o.cwd = "/tmp";
+    sys::RunResult r;
+    CHECK_EQ(sys::runChild(o, {}, std::chrono::milliseconds(0), 0, SIGTERM, r), 0);
+    CHECK_EQ(r.out, std::string("bar:/tmp\n"));
+    o.inheritEnv = false;
+    o.env = {"PATH=/usr/bin:/bin"};
+    o.argv = {"sh", "-c", "echo [$HOME]"};
+    CHECK_EQ(sys::runChild(o, {}, std::chrono::milliseconds(0), 0, SIGTERM, r), 0);
+    CHECK_EQ(r.out, std::string("[]\n"));
+}
+
+TEST(missingProgramIsENOENT)
+{
+    sys::SpawnOptions o;
+    o.argv = {"no-such-program-pechka"};
+    sys::SpawnResult s;
+    CHECK_EQ(sys::spawnChild(o, s), ENOENT);
+    o.argv = {"/no/such/path"};
+    CHECK_EQ(sys::spawnChild(o, s), ENOENT);
+    o.argv = {"sh"};
+    o.cwd = "/no/such/dir";
+    CHECK_EQ(sys::spawnChild(o, s), ENOENT);
+}
+
+TEST(timeoutKillsAndSignalIsReported)
+{
+    sys::RunResult r;
+    CHECK_EQ(sys::runChild(shell("sleep 5"), {}, std::chrono::milliseconds(50), 0, SIGTERM, r), 0);
+    CHECK(r.timedOut);
+    CHECK_EQ(r.status.signal, SIGTERM);
+    CHECK_EQ(sys::runChild(shell("yes"), {}, std::chrono::milliseconds(0), 1000, SIGKILL, r), 0);
+    CHECK(r.overflow);
+    CHECK_EQ(r.out.size(), std::size_t(1000));
+    CHECK_EQ(r.status.signal, SIGKILL);
+}
+
+TEST(pidfdBecomesReadableAtExit)
+{
+    sys::SpawnResult s;
+    CHECK_EQ(sys::spawnChild(shell("exit 5"), s), 0);
+    CHECK(s.pid > 0);
+    if (s.pidFd >= 0) {
+        pollfd p{s.pidFd, POLLIN, 0};
+        CHECK_EQ(::poll(&p, 1, 5000), 1);
+        ::close(s.pidFd);
+    }
+    sys::ChildStatus st;
+    CHECK_EQ(sys::waitChild(s.pid, true, st), 0);
+    CHECK(st.exited);
+    CHECK_EQ(st.exitCode, 5);
+    for (int fd : {s.stdinFd, s.stdoutFd, s.stderrFd})
+        if (fd >= 0)
+            ::close(fd);
+}
+
+int main() { return tst::runAll("child"); }

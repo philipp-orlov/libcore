@@ -1,0 +1,372 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+#include "sys/child.hpp"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+extern char** environ;
+
+namespace sys {
+
+namespace {
+
+void closeFd(int& fd) noexcept
+{
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
+int makePipe(int fds[2]) noexcept
+{
+#if defined(__linux__)
+    return ::pipe2(fds, O_CLOEXEC) == 0 ? 0 : errno;
+#else
+    if (::pipe(fds) != 0)
+        return errno;
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+#endif
+}
+
+void setNonBlocking(int fd) noexcept { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK); }
+
+bool isExecutable(const std::string& p)
+{
+    struct stat st;
+    return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(p.c_str(), X_OK) == 0;
+}
+
+/// Exit of a child whose exec failed: the parent learns why from the pipe and reaps it.
+[[noreturn]] void childFail(int reportFd, int error) noexcept
+{
+    ssize_t r = ::write(reportFd, &error, sizeof error);
+    (void)r;
+    ::_exit(127);
+}
+
+}  // namespace
+
+std::string findProgram(std::string_view program, std::string_view path)
+{
+    if (program.empty())
+        return std::string();
+    if (program.find('/') != std::string_view::npos)
+        return std::string(program);
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        std::size_t end = path.find(':', start);
+        if (end == std::string_view::npos)
+            end = path.size();
+        std::string dir(path.substr(start, end - start));
+        if (dir.empty())
+            dir = ".";
+        std::string candidate = dir + "/" + std::string(program);
+        if (isExecutable(candidate))
+            return candidate;
+        start = end + 1;
+    }
+    return std::string();
+}
+
+int spawnChild(const SpawnOptions& options, SpawnResult& out)
+{
+    out = SpawnResult{};
+    if (options.argv.empty() && options.file.empty())
+        return EINVAL;
+
+    // Everything the child needs is made here, before the fork: between fork and exec it may call only what is
+    // async-signal-safe.
+    std::vector<std::string> envStrings;
+    if (options.inheritEnv) {
+        for (char** e = environ; e && *e; ++e) {
+            const char* eq = std::strchr(*e, '=');
+            const std::size_t nameLen = eq ? std::size_t(eq - *e) : std::strlen(*e);
+            bool overridden = false;
+            for (const std::string& o : options.env)
+                if (o.size() > nameLen && o[nameLen] == '=' && o.compare(0, nameLen, *e, nameLen) == 0)
+                    overridden = true;
+            if (!overridden)
+                envStrings.emplace_back(*e);
+        }
+    }
+    for (const std::string& o : options.env)
+        envStrings.push_back(o);
+    std::vector<char*> envp;
+    for (std::string& s : envStrings)
+        envp.push_back(&s[0]);
+    envp.push_back(nullptr);
+
+    std::vector<std::string> argvStrings = options.argv;
+    if (argvStrings.empty())
+        argvStrings.push_back(options.file);
+    std::vector<char*> argv;
+    for (std::string& s : argvStrings)
+        argv.push_back(&s[0]);
+    argv.push_back(nullptr);
+
+    std::string program = options.file.empty() ? argvStrings[0] : options.file;
+    if (program.find('/') == std::string::npos) {
+        std::string pathValue;
+        bool found = false;
+        for (const std::string& o : options.env)
+            if (o.compare(0, 5, "PATH=") == 0) {
+                pathValue = o.substr(5);
+                found = true;
+            }
+        if (!found && options.inheritEnv) {
+            const char* p = std::getenv("PATH");
+            pathValue = p ? p : "/usr/local/bin:/usr/bin:/bin";
+        }
+        program = findProgram(program, pathValue);
+        if (program.empty())
+            return ENOENT;
+    } else if (!options.cwd.empty() && program[0] != '/') {
+        // A relative program path is relative to the child's directory, as the child sees it.
+    }
+
+    int pipes[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+    int devNull = -1;
+    int report[2] = {-1, -1};
+    auto cleanup = [&] {
+        for (auto& p : pipes) {
+            closeFd(p[0]);
+            closeFd(p[1]);
+        }
+        closeFd(devNull);
+        closeFd(report[0]);
+        closeFd(report[1]);
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (options.stdio[i] == SpawnOptions::Stdio::Pipe) {
+            if (int e = makePipe(pipes[i])) {
+                cleanup();
+                return e;
+            }
+        } else if (options.stdio[i] == SpawnOptions::Stdio::Ignore && devNull < 0) {
+            devNull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+        }
+    }
+    if (int e = makePipe(report)) {
+        cleanup();
+        return e;
+    }
+    const char* cwd = options.cwd.empty() ? nullptr : options.cwd.c_str();
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int e = errno;
+        cleanup();
+        return e;
+    }
+    if (pid == 0) {
+        // The child. Descriptors 0..2 first, from what each was asked to be.
+        int target[3];
+        for (int i = 0; i < 3; ++i) {
+            switch (options.stdio[i]) {
+                case SpawnOptions::Stdio::Inherit: target[i] = i; break;
+                case SpawnOptions::Stdio::Pipe: target[i] = i == 0 ? pipes[i][0] : pipes[i][1]; break;
+                case SpawnOptions::Stdio::Ignore: target[i] = devNull; break;
+                case SpawnOptions::Stdio::Fd: target[i] = options.stdioFd[i]; break;
+            }
+        }
+        // A source that is itself 0..2 would be overwritten by an earlier dup2: move such sources up first.
+        for (int i = 0; i < 3; ++i) {
+            if (target[i] >= 0 && target[i] < 3 && target[i] != i) {
+                const int moved = ::fcntl(target[i], F_DUPFD_CLOEXEC, 3);
+                if (moved < 0)
+                    childFail(report[1], errno);
+                target[i] = moved;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (target[i] == i) {
+                const int flags = ::fcntl(i, F_GETFD);
+                if (flags >= 0)
+                    ::fcntl(i, F_SETFD, flags & ~FD_CLOEXEC);
+            } else if (target[i] >= 0 && ::dup2(target[i], i) < 0) {
+                childFail(report[1], errno);
+            }
+        }
+        // Signals the parent ignored or blocked (the runtime may) are back to their defaults.
+        sigset_t none;
+        sigemptyset(&none);
+        ::sigprocmask(SIG_SETMASK, &none, nullptr);
+        for (int s = 1; s < 32; ++s)
+            if (s != SIGKILL && s != SIGSTOP)
+                ::signal(s, SIG_DFL);
+        if (options.detached)
+            ::setsid();
+        if (options.gid >= 0 && ::setgid(gid_t(options.gid)) != 0)
+            childFail(report[1], errno);
+        if (options.uid >= 0 && ::setuid(uid_t(options.uid)) != 0)
+            childFail(report[1], errno);
+        if (cwd && ::chdir(cwd) != 0)
+            childFail(report[1], errno);
+        ::execve(program.c_str(), argv.data(), envp.data());
+        childFail(report[1], errno);
+    }
+
+    // The parent.
+    closeFd(report[1]);
+    int childError = 0;
+    for (;;) {
+        const ssize_t n = ::read(report[0], &childError, sizeof childError);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n != sizeof childError)
+            childError = 0;  // the pipe closed on exec: the child runs
+        break;
+    }
+    closeFd(report[0]);
+    if (childError) {
+        int status;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        cleanup();
+        return childError;
+    }
+    out.pid = int(pid);
+    if (pipes[0][1] >= 0) {
+        out.stdinFd = pipes[0][1];
+        pipes[0][1] = -1;
+        setNonBlocking(out.stdinFd);
+    }
+    if (pipes[1][0] >= 0) {
+        out.stdoutFd = pipes[1][0];
+        pipes[1][0] = -1;
+        setNonBlocking(out.stdoutFd);
+    }
+    if (pipes[2][0] >= 0) {
+        out.stderrFd = pipes[2][0];
+        pipes[2][0] = -1;
+        setNonBlocking(out.stderrFd);
+    }
+    cleanup();
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    out.pidFd = int(::syscall(SYS_pidfd_open, pid, 0));
+    if (out.pidFd >= 0)
+        ::fcntl(out.pidFd, F_SETFD, FD_CLOEXEC);
+#endif
+    return 0;
+}
+
+int waitChild(int pid, bool block, ChildStatus& status)
+{
+    int raw = 0;
+    for (;;) {
+        const pid_t r = ::waitpid(pid_t(pid), &raw, block ? 0 : WNOHANG);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return errno;
+        }
+        if (r == 0) {
+            status.exited = false;
+            return 0;
+        }
+        break;
+    }
+    status.exited = true;
+    if (WIFEXITED(raw)) {
+        status.exitCode = WEXITSTATUS(raw);
+        status.signal = 0;
+    } else if (WIFSIGNALED(raw)) {
+        status.exitCode = -1;
+        status.signal = WTERMSIG(raw);
+    }
+    return 0;
+}
+
+int runChild(const SpawnOptions& options, std::string_view input, std::chrono::milliseconds timeout,
+             std::size_t maxBuffer, int killSignal, RunResult& out)
+{
+    out = RunResult{};
+    SpawnResult child;
+    if (int e = spawnChild(options, child))
+        return e;
+    closeFd(child.pidFd);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::size_t written = 0;
+    if (child.stdinFd >= 0 && input.empty())
+        closeFd(child.stdinFd);
+    bool killed = false;
+    char buffer[65536];
+    while (child.stdinFd >= 0 || child.stdoutFd >= 0 || child.stderrFd >= 0) {
+        pollfd fds[3];
+        int n = 0;
+        if (child.stdinFd >= 0)
+            fds[n++] = pollfd{child.stdinFd, POLLOUT, 0};
+        if (child.stdoutFd >= 0)
+            fds[n++] = pollfd{child.stdoutFd, POLLIN, 0};
+        if (child.stderrFd >= 0)
+            fds[n++] = pollfd{child.stderrFd, POLLIN, 0};
+        int wait = -1;
+        if (timeout.count() > 0) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            wait = left.count() > 0 ? int(left.count()) : 0;
+        }
+        const int r = ::poll(fds, nfds_t(n), wait);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (r == 0) {
+            out.timedOut = true;
+            ::kill(pid_t(child.pid), killSignal);
+            killed = true;
+            break;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (!fds[i].revents)
+                continue;
+            if (fds[i].fd == child.stdinFd) {
+                const ssize_t w = ::write(child.stdinFd, input.data() + written, input.size() - written);
+                if (w > 0)
+                    written += std::size_t(w);
+                if ((w < 0 && errno != EAGAIN && errno != EINTR) || written == input.size())
+                    closeFd(child.stdinFd);
+                continue;
+            }
+            const bool isOut = fds[i].fd == child.stdoutFd;
+            const ssize_t got = ::read(fds[i].fd, buffer, sizeof buffer);
+            if (got > 0) {
+                std::string& sink = isOut ? out.out : out.err;
+                sink.append(buffer, std::size_t(got));
+                if (maxBuffer && sink.size() > maxBuffer) {
+                    sink.resize(maxBuffer);
+                    out.overflow = true;
+                    ::kill(pid_t(child.pid), killSignal);
+                    killed = true;
+                }
+            } else if (got == 0 || (errno != EAGAIN && errno != EINTR)) {
+                closeFd(isOut ? child.stdoutFd : child.stderrFd);
+            }
+        }
+        if (killed)
+            break;
+    }
+    closeFd(child.stdinFd);
+    closeFd(child.stdoutFd);
+    closeFd(child.stderrFd);
+    return waitChild(child.pid, true, out.status);
+}
+
+}  // namespace sys
