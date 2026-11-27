@@ -46,7 +46,7 @@ struct Options
     int memLevel = 8;     ///< deflate: 1 to 9
     int strategy = 0;     ///< deflate: Z_DEFAULT_STRATEGY and the others, by number
     std::size_t maxOutput = 0;  ///< inflate: the most bytes it may produce over the stream's life; 0: no cap
-    std::string_view dictionary;
+    std::string_view dictionary;  ///< copied by the stream
 };
 
 /// A deflate or inflate stream. `write` appends what it produces to `out`.

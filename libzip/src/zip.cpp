@@ -15,6 +15,7 @@ struct Stream::Impl
     bool deflating = false;
     Format format = Format::Zlib;
     Options options;
+    std::string dictionary;  ///< the stream's own copy: `options.dictionary` views it
     bool ended = false;
 };
 
@@ -52,11 +53,13 @@ std::unique_ptr<Stream> Stream::deflater(Format format, const Options& options)
     i.deflating = true;
     i.format = format == Format::Auto ? Format::Zlib : format;
     i.options = options;
+    i.dictionary = std::string(options.dictionary);
+    i.options.dictionary = i.dictionary;
     if (deflateInit2(&i.z, options.level, Z_DEFLATED, bitsFor(i.format, options.windowBits, true), options.memLevel,
                      options.strategy) != Z_OK)
         return nullptr;
-    if (!options.dictionary.empty())
-        deflateSetDictionary(&i.z, reinterpret_cast<const Bytef*>(options.dictionary.data()), uInt(options.dictionary.size()));
+    if (!i.dictionary.empty())
+        deflateSetDictionary(&i.z, reinterpret_cast<const Bytef*>(i.dictionary.data()), uInt(i.dictionary.size()));
     return s;
 }
 
@@ -68,10 +71,12 @@ std::unique_ptr<Stream> Stream::inflater(Format format, const Options& options)
     i.deflating = false;
     i.format = format;
     i.options = options;
+    i.dictionary = std::string(options.dictionary);
+    i.options.dictionary = i.dictionary;
     if (inflateInit2(&i.z, bitsFor(format, options.windowBits, false)) != Z_OK)
         return nullptr;
-    if (format == Format::Raw && !options.dictionary.empty())
-        inflateSetDictionary(&i.z, reinterpret_cast<const Bytef*>(options.dictionary.data()), uInt(options.dictionary.size()));
+    if (format == Format::Raw && !i.dictionary.empty())
+        inflateSetDictionary(&i.z, reinterpret_cast<const Bytef*>(i.dictionary.data()), uInt(i.dictionary.size()));
     return s;
 }
 
