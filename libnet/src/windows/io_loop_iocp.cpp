@@ -513,6 +513,11 @@ void TcpConnection::asyncRead(unsigned char* buffer, size_t bufferCapacity, IoCa
     impl_->submitRead();
 }
 
+bool TcpConnection::cancelRead()
+{
+    return false;  // a read handed to the kernel completes
+}
+
 void TcpConnection::asyncWrite(const unsigned char* data, size_t length, IoCallback callback)
 {
     if (impl_->closed) {

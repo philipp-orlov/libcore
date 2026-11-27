@@ -115,6 +115,10 @@ public:
     // and it is the mode a backend that hands out its own receive buffers
     // (io_uring) serves natively.
     void asyncRead(unsigned char* buffer, size_t bufferCapacity, IoCallback callback);
+    // Withdraws an asyncRead that has not completed: its callback will not run, and nothing is read for it. True
+    // when one was withdrawn; false when none was pending, or on a backend whose reads cannot be withdrawn once
+    // started (io_uring, IOCP). For an owner that hands the connection to another reader (TLS after STARTTLS).
+    bool cancelRead();
 
     // Writes exactly `length` bytes from `data`; `data` must stay valid
     // until callback fires. Only one asyncWrite may be outstanding at a time.

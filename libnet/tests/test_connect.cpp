@@ -92,4 +92,31 @@ TEST(addresses)
     CHECK(net::resolveAddress("no-such-host.invalid", 80, address, length) != 0);
 }
 
+TEST(aPendingReadIsWithdrawn)
+{
+    net::IoLoop loop;
+    net::TcpListener listener(loop, "127.0.0.1", 0, false);
+    std::shared_ptr<net::TcpConnection> served;
+    listener.asyncAccept([&](net::socket_t fd) { served = std::make_shared<net::TcpConnection>(loop, fd); });
+    sockaddr_storage address;
+    socklen_t length = 0;
+    net::numericAddress("127.0.0.1", listener.localPort(), address, length);
+    net::TcpConnect connect(loop);
+    int fd = -2;
+    connect.start(address, length, std::chrono::milliseconds(5000), [&](int f, int) { fd = f; });
+    loop.runWhile([&] { return fd == -2 || !served; });
+    auto client = std::make_shared<net::TcpConnection>(loop, fd);
+    bool first = false;
+    CHECK(!client->cancelRead());
+    client->asyncRead(nullptr, 0, [&](net::IoResult) { first = true; });
+    CHECK(client->cancelRead());
+    // A new reader gets the bytes; the withdrawn one never runs.
+    std::string got;
+    client->asyncRead(nullptr, 0, [&](net::IoResult r) { got.assign(reinterpret_cast<const char*>(r.data), r.bytes); });
+    served->asyncWrite(reinterpret_cast<const unsigned char*>("abc"), 3, [](net::IoResult) {});
+    loop.runWhile([&] { return got.empty(); });
+    CHECK_EQ(got, std::string("abc"));
+    CHECK(!first);
+}
+
 int main() { return tst::runAll("connect"); }

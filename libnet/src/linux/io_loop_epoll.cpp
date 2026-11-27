@@ -642,6 +642,17 @@ void TcpConnection::asyncRead(unsigned char* buffer, size_t bufferCapacity, IoCa
     impl.attemptOrDefer(&Impl::attemptRead);
 }
 
+bool TcpConnection::cancelRead()
+{
+    Impl& impl = *impl_;
+    if (!impl.readPending)
+        return false;
+    // attemptRead and a deferred retry both look at readPending first.
+    impl.readPending = false;
+    impl.readCallback = nullptr;
+    return true;
+}
+
 void TcpConnection::asyncWrite(const unsigned char* data, size_t length, IoCallback callback)
 {
     Impl& impl = *impl_;
