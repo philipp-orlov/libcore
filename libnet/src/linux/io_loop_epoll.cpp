@@ -930,4 +930,68 @@ void TcpListener::close()
     impl_->fd = kInvalidSocket;
 }
 
+// ---------------------------------------------------------------- FdWatcher ---
+
+struct FdWatcher::Impl : EpollHandler
+{
+    IoLoop* loop = nullptr;
+    int fd = -1;
+    uint32_t events = 0;
+    bool added = false;
+    std::function<void(uint32_t)> callback;
+
+    void onEvent(uint32_t ev) override
+    {
+        uint32_t out = 0;
+        if (ev & EPOLLIN)
+            out |= FdWatcher::Readable;
+        if (ev & EPOLLOUT)
+            out |= FdWatcher::Writable;
+        if (ev & (EPOLLHUP | EPOLLRDHUP))
+            out |= FdWatcher::Hangup;
+        if (ev & EPOLLERR)
+            out |= FdWatcher::Error;
+        // The callback may destroy the watcher: what it runs and this object stay alive until it returns.
+        auto keep = callback;
+        if (keep)
+            keep(out);
+    }
+    void onDeferred() override {}
+};
+
+FdWatcher::FdWatcher(IoLoop& loop, int fd) : loop_(loop), fd_(fd), impl_(std::make_shared<Impl>())
+{
+    impl_->loop = &loop;
+    impl_->fd = fd;
+}
+
+FdWatcher::~FdWatcher()
+{
+    stop();
+    // A callback being dispatched may be this watcher's own: keep its object until the round ends.
+    loop_.impl()->graveyard.push_back(impl_);
+}
+
+void FdWatcher::start(uint32_t events, std::function<void(uint32_t)> callback)
+{
+    impl_->callback = std::move(callback);
+    epoll_event ev{};
+    ev.events = ((events & Readable) ? uint32_t(EPOLLIN | EPOLLRDHUP) : 0u) | ((events & Writable) ? uint32_t(EPOLLOUT) : 0u);
+    ev.data.u64 = loop_.impl()->registerHandler(impl_.get());
+    const int op = impl_->added ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+    if (epoll_ctl(loop_.impl()->epfd, op, fd_, &ev) != 0)
+        throw std::system_error(errno, std::generic_category(), "epoll_ctl (FdWatcher)");
+    impl_->added = true;
+    impl_->events = events;
+}
+
+void FdWatcher::stop()
+{
+    if (impl_->added) {
+        epoll_ctl(loop_.impl()->epfd, EPOLL_CTL_DEL, fd_, nullptr);
+        impl_->added = false;
+    }
+    loop_.impl()->unregisterHandler(*impl_);
+}
+
 }  // namespace net

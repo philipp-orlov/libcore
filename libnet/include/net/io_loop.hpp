@@ -173,4 +173,37 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
+// Readiness of a descriptor the caller owns and keeps open (a pipe, a pidfd, a signalfd, a terminal): the
+// callback runs on the loop's thread for as long as the watcher is started and the descriptor is ready
+// (level-triggered: read or write until EAGAIN, or the callback comes again). The callback may stop or
+// destroy the watcher. The epoll backend implements it; the others throw std::logic_error from start().
+class FdWatcher
+{
+public:
+    enum Events : uint32_t
+    {
+        Readable = 1,
+        Writable = 2,
+        Hangup = 4,  // reported, not asked for: the other end closed
+        Error = 8,   // reported, not asked for
+    };
+
+    FdWatcher(IoLoop& loop, int fd);
+    ~FdWatcher();
+    FdWatcher(const FdWatcher&) = delete;
+    FdWatcher& operator=(const FdWatcher&) = delete;
+
+    // Watch for `events` (Readable, Writable or both); a second call changes what is watched and the callback.
+    void start(uint32_t events, std::function<void(uint32_t events)> callback);
+    void stop();
+    int fd() const noexcept { return fd_; }
+
+    struct Impl;
+
+private:
+    IoLoop& loop_;
+    int fd_;
+    std::shared_ptr<Impl> impl_;
+};
+
 }  // namespace net

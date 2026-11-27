@@ -779,4 +779,19 @@ void TcpListener::close()
     impl_->fd = kInvalidSocket;
 }
 
+// FdWatcher: not implemented for the IOCP loop yet.
+struct FdWatcher::Impl
+{
+};
+
+FdWatcher::FdWatcher(IoLoop& loop, int fd) : loop_(loop), fd_(fd), impl_(std::make_shared<Impl>()) {}
+FdWatcher::~FdWatcher() = default;
+
+void FdWatcher::start(uint32_t, std::function<void(uint32_t)>)
+{
+    throw std::logic_error("FdWatcher is not implemented for the IOCP loop");
+}
+
+void FdWatcher::stop() {}
+
 }  // namespace net
