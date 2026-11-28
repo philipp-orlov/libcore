@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// libzip: deflate and inflate (zlib, gzip and raw streams) on zlib, streaming and one-shot, with a cap on what
-// inflating may produce (a decompression bomb stops at the cap), and CRC-32. No allocation of its own per call
-// beyond zlib's state and the output the caller asks for. Brotli and zstd come when their libraries are vendored
-// (match-bun.md T2-01, D9).
+// libzip: deflate and inflate (zlib, gzip and raw streams) on zlib, and Zstandard on the system's libzstd when it is
+// found, streaming and one-shot, with a cap on what inflating may produce (a decompression bomb stops at the cap),
+// and CRC-32. No allocation of its own per call beyond the library's state and the output the caller asks for.
+// Brotli comes when its library is vendored (match-bun.md T2-01, D9).
 #pragma once
 
 #include <cstddef>
@@ -21,7 +21,11 @@ enum class Format : std::uint8_t
     Gzip,  ///< RFC 1952
     Raw,   ///< RFC 1951, no header
     Auto,  ///< inflate only: gzip or zlib, by the header
+    Zstd,  ///< Zstandard (RFC 8878); only when built with libzstd (`zstdAvailable`)
 };
+
+/// Whether this build has Zstandard.
+bool zstdAvailable() noexcept;
 
 enum class Status : std::uint8_t
 {
@@ -41,7 +45,7 @@ enum class Flush : std::uint8_t
 
 struct Options
 {
-    int level = 6;        ///< deflate: 0 (none) to 9 (best); -1 the default
+    int level = 6;        ///< deflate: 0 (none) to 9 (best); -1 the default. Zstd: 1 to 22; -1 or 0 its default (3)
     int windowBits = 15;  ///< 8 to 15
     int memLevel = 8;     ///< deflate: 1 to 9
     int strategy = 0;     ///< deflate: Z_DEFAULT_STRATEGY and the others, by number

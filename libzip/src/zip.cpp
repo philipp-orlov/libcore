@@ -4,6 +4,9 @@
 #include "zip/zip.hpp"
 
 #include <zlib.h>
+#ifdef ZIP_WITH_ZSTD
+#include <zstd.h>
+#endif
 
 #include <cstring>
 
@@ -17,7 +20,19 @@ struct Stream::Impl
     Options options;
     std::string dictionary;  ///< the stream's own copy: `options.dictionary` views it
     bool ended = false;
+    void* zstd = nullptr;  ///< ZSTD_CCtx or ZSTD_DCtx for Format::Zstd; z is unused then
+    std::uint64_t zstdIn = 0, zstdOut = 0;
+    std::size_t zstdLast = 0;  ///< ZSTD_decompressStream's last answer: 0 at the end of a frame
 };
+
+bool zstdAvailable() noexcept
+{
+#ifdef ZIP_WITH_ZSTD
+    return true;
+#else
+    return false;
+#endif
+}
 
 namespace {
 
@@ -28,6 +43,7 @@ int bitsFor(Format format, int windowBits, bool deflating)
         case Format::Gzip: return windowBits + 16;
         case Format::Raw: return -windowBits;
         case Format::Auto: return deflating ? windowBits : windowBits + 32;
+        case Format::Zstd: break;  // not zlib's
     }
     return windowBits;
 }
@@ -51,6 +67,21 @@ std::unique_ptr<Stream> Stream::deflater(Format format, const Options& options)
     s->impl_ = std::make_unique<Impl>();
     Impl& i = *s->impl_;
     i.deflating = true;
+    if (format == Format::Zstd) {
+#ifdef ZIP_WITH_ZSTD
+        i.format = format;
+        i.options = options;
+        ZSTD_CCtx* c = ZSTD_createCCtx();
+        if (!c)
+            return nullptr;
+        i.zstd = c;
+        if (options.level > 0)
+            ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, options.level);
+        return s;
+#else
+        return nullptr;
+#endif
+    }
     i.format = format == Format::Auto ? Format::Zlib : format;
     i.options = options;
     i.dictionary = std::string(options.dictionary);
@@ -70,6 +101,18 @@ std::unique_ptr<Stream> Stream::inflater(Format format, const Options& options)
     Impl& i = *s->impl_;
     i.deflating = false;
     i.format = format;
+    if (format == Format::Zstd) {
+#ifdef ZIP_WITH_ZSTD
+        i.options = options;
+        ZSTD_DCtx* d = ZSTD_createDCtx();
+        if (!d)
+            return nullptr;
+        i.zstd = d;
+        return s;
+#else
+        return nullptr;
+#endif
+    }
     i.options = options;
     i.dictionary = std::string(options.dictionary);
     i.options.dictionary = i.dictionary;
@@ -84,6 +127,15 @@ Stream::~Stream()
 {
     if (!impl_)
         return;
+    if (impl_->format == Format::Zstd) {
+#ifdef ZIP_WITH_ZSTD
+        if (impl_->deflating)
+            ZSTD_freeCCtx(static_cast<ZSTD_CCtx*>(impl_->zstd));
+        else
+            ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(impl_->zstd));
+#endif
+        return;
+    }
     if (impl_->deflating)
         deflateEnd(&impl_->z);
     else
@@ -92,6 +144,18 @@ Stream::~Stream()
 
 void Stream::reset()
 {
+#ifdef ZIP_WITH_ZSTD
+    if (impl_->format == Format::Zstd) {
+        if (impl_->deflating)
+            ZSTD_CCtx_reset(static_cast<ZSTD_CCtx*>(impl_->zstd), ZSTD_reset_session_only);
+        else
+            ZSTD_DCtx_reset(static_cast<ZSTD_DCtx*>(impl_->zstd), ZSTD_reset_session_only);
+        impl_->ended = false;
+        impl_->zstdLast = 0;
+        trailing_ = 0;
+        return;
+    }
+#endif
     if (impl_->deflating)
         deflateReset(&impl_->z);
     else
@@ -100,12 +164,84 @@ void Stream::reset()
     trailing_ = 0;
 }
 
-std::uint64_t Stream::totalIn() const noexcept { return impl_->z.total_in; }
-std::uint64_t Stream::totalOut() const noexcept { return impl_->z.total_out; }
+std::uint64_t Stream::totalIn() const noexcept { return impl_->format == Format::Zstd ? impl_->zstdIn : impl_->z.total_in; }
+std::uint64_t Stream::totalOut() const noexcept { return impl_->format == Format::Zstd ? impl_->zstdOut : impl_->z.total_out; }
+
+#ifdef ZIP_WITH_ZSTD
+namespace {
+
+/// Format::Zstd's write: frames out; or frames in, one after another, as `zstd -d` reads them.
+Status zstdWrite(Stream::Impl& i, const void* data, std::size_t size, Flush flush, std::string& out, const char*& message)
+{
+    char chunk[64 * 1024];
+    ZSTD_inBuffer in{data, size, 0};
+    i.zstdIn += size;
+    if (i.deflating) {
+        auto* c = static_cast<ZSTD_CCtx*>(i.zstd);
+        const ZSTD_EndDirective mode = flush == Flush::Finish ? ZSTD_e_end : flush == Flush::None ? ZSTD_e_continue : ZSTD_e_flush;
+        for (;;) {
+            ZSTD_outBuffer o{chunk, sizeof chunk, 0};
+            const std::size_t left = ZSTD_compressStream2(c, &o, &in, mode);
+            if (ZSTD_isError(left)) {
+                message = ZSTD_getErrorName(left);
+                return Status::Error;
+            }
+            out.append(chunk, o.pos);
+            i.zstdOut += o.pos;
+            if (mode == ZSTD_e_continue ? in.pos == in.size : left == 0)
+                break;
+        }
+        if (mode == ZSTD_e_end) {
+            i.ended = true;
+            return Status::End;
+        }
+        return Status::Ok;
+    }
+    auto* d = static_cast<ZSTD_DCtx*>(i.zstd);
+    for (;;) {
+        ZSTD_outBuffer o{chunk, sizeof chunk, 0};
+        const std::size_t r = ZSTD_decompressStream(d, &o, &in);
+        if (ZSTD_isError(r)) {
+            message = ZSTD_getErrorName(r);
+            return Status::Error;
+        }
+        i.zstdLast = r;
+        if (o.pos) {
+            if (i.options.maxOutput && i.zstdOut + o.pos > i.options.maxOutput) {
+                message = "the output would pass the limit";
+                return Status::TooLarge;
+            }
+            out.append(chunk, o.pos);
+            i.zstdOut += o.pos;
+        }
+        if (o.pos == o.size || in.pos < in.size)
+            continue;  // more may be waiting
+        break;
+    }
+    if (flush == Flush::Finish) {
+        if (i.zstdLast != 0) {
+            message = "unexpected end of file";
+            return Status::Error;
+        }
+        i.ended = true;
+        return Status::End;
+    }
+    return Status::Ok;
+}
+
+}  // namespace
+#endif
 
 Status Stream::write(const void* data, std::size_t size, Flush flush, std::string& out)
 {
     Impl& i = *impl_;
+#ifdef ZIP_WITH_ZSTD
+    if (i.format == Format::Zstd) {
+        if (i.ended)
+            return Status::End;
+        return zstdWrite(i, data, size, flush, out, message_);
+    }
+#endif
     if (i.ended) {
         trailing_ += size;
         return Status::End;

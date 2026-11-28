@@ -81,4 +81,33 @@ TEST(capAndCorruptInput)
     CHECK_EQ(zip::crc32("lo", zip::crc32("hel")), std::uint32_t(0x3610a686));
 }
 
+TEST(zstdRoundTripsAndFrames)
+{
+    if (!zip::zstdAvailable())
+        return;
+    std::string text;
+    for (int i = 0; i < 30000; ++i)
+        text += "zstd line " + std::to_string(i % 101) + "\n";
+    std::string z, back;
+    CHECK(zip::deflate(zip::Format::Zstd, text, z) == zip::Status::Ok);
+    CHECK(z.size() < text.size() / 10);
+    CHECK(zip::inflate(zip::Format::Zstd, z, back) == zip::Status::Ok);
+    CHECK(back == text);
+    // Streaming in pieces, two frames one after the other, a cap, a truncated frame.
+    auto d = zip::Stream::deflater(zip::Format::Zstd);
+    std::string streamed;
+    for (std::size_t i = 0; i < text.size(); i += 4096)
+        CHECK(d->write(text.data() + i, std::min<std::size_t>(4096, text.size() - i), zip::Flush::None, streamed) == zip::Status::Ok);
+    CHECK(d->write(nullptr, 0, zip::Flush::Finish, streamed) == zip::Status::End);
+    std::string two;
+    CHECK(zip::inflate(zip::Format::Zstd, streamed + z, two) == zip::Status::Ok);
+    CHECK(two == text + text);
+    zip::Options o;
+    o.maxOutput = 1000;
+    std::string capped;
+    CHECK(zip::inflate(zip::Format::Zstd, z, capped, o) == zip::Status::TooLarge);
+    std::string cut;
+    CHECK(zip::inflate(zip::Format::Zstd, z.substr(0, z.size() / 2), cut) == zip::Status::Error);
+}
+
 int main() { return tst::runAll("zip"); }
