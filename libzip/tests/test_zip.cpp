@@ -99,6 +99,13 @@ TEST(zstdRoundTripsAndFrames)
     for (std::size_t i = 0; i < text.size(); i += 4096)
         CHECK(d->write(text.data() + i, std::min<std::size_t>(4096, text.size() - i), zip::Flush::None, streamed) == zip::Status::Ok);
     CHECK(d->write(nullptr, 0, zip::Flush::Finish, streamed) == zip::Status::End);
+    // Fed in pieces, then a Finish with nothing more (as fetch does at the end of a body).
+    auto in = zip::Stream::inflater(zip::Format::Zstd);
+    std::string pieces;
+    for (std::size_t i = 0; i < z.size(); i += 100)
+        CHECK(in->write(z.data() + i, std::min<std::size_t>(100, z.size() - i), zip::Flush::None, pieces) == zip::Status::Ok);
+    CHECK(in->write(nullptr, 0, zip::Flush::Finish, pieces) == zip::Status::End);
+    CHECK(pieces == text);
     std::string two;
     CHECK(zip::inflate(zip::Format::Zstd, streamed + z, two) == zip::Status::Ok);
     CHECK(two == text + text);

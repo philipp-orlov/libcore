@@ -200,12 +200,15 @@ Status zstdWrite(Stream::Impl& i, const void* data, std::size_t size, Flush flus
     auto* d = static_cast<ZSTD_DCtx*>(i.zstd);
     for (;;) {
         ZSTD_outBuffer o{chunk, sizeof chunk, 0};
+        const std::size_t before = in.pos;
         const std::size_t r = ZSTD_decompressStream(d, &o, &in);
         if (ZSTD_isError(r)) {
             message = ZSTD_getErrorName(r);
             return Status::Error;
         }
-        i.zstdLast = r;
+        // A call that read and wrote nothing (no input after a whole frame) says only how much the next frame wants.
+        if (in.pos != before || o.pos != 0)
+            i.zstdLast = r;
         if (o.pos) {
             if (i.options.maxOutput && i.zstdOut + o.pos > i.options.maxOutput) {
                 message = "the output would pass the limit";
