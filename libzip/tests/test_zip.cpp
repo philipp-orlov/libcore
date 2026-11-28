@@ -117,4 +117,70 @@ TEST(zstdRoundTripsAndFrames)
     CHECK(zip::inflate(zip::Format::Zstd, z.substr(0, z.size() / 2), cut) == zip::Status::Error);
 }
 
+TEST(oneShotAndStreamsAgree)
+{
+    // The one-shot forms may use libdeflate, the streams zlib: each reads what the other writes.
+    std::string text;
+    for (int i = 0; i < 50000; ++i)
+        text += "agree " + std::to_string(i % 89) + "\n";
+    for (zip::Format f : {zip::Format::Zlib, zip::Format::Gzip, zip::Format::Raw}) {
+        std::string z, back;
+        CHECK(zip::deflate(f, text, z) == zip::Status::Ok);
+        auto in = zip::Stream::inflater(f);
+        CHECK(in->write(z.data(), z.size(), zip::Flush::Finish, back) == zip::Status::End);
+        CHECK(back == text);
+        auto d = zip::Stream::deflater(f);
+        std::string streamed, again;
+        CHECK(d->write(text.data(), text.size(), zip::Flush::Finish, streamed) == zip::Status::End);
+        CHECK(zip::inflate(f, streamed, again) == zip::Status::Ok);
+        CHECK(again == text);
+    }
+}
+
+TEST(brotliRoundTripsAndStreams)
+{
+    if (!zip::brotliAvailable())
+        return;
+    std::string text;
+    for (int i = 0; i < 30000; ++i)
+        text += "brotli line " + std::to_string(i % 103) + "\n";
+    std::string z, back;
+    zip::Options fast;
+    fast.level = 4;
+    CHECK(zip::deflate(zip::Format::Brotli, text, z, fast) == zip::Status::Ok);
+    CHECK(z.size() < text.size() / 10);
+    CHECK(zip::inflate(zip::Format::Brotli, z, back) == zip::Status::Ok);
+    CHECK(back == text);
+    auto d = zip::Stream::deflater(zip::Format::Brotli, fast);
+    std::string streamed;
+    for (std::size_t i = 0; i < text.size(); i += 4096) {
+        const zip::Flush f = i % 40960 == 0 ? zip::Flush::Sync : zip::Flush::None;
+        CHECK(d->write(text.data() + i, std::min<std::size_t>(4096, text.size() - i), f, streamed) == zip::Status::Ok);
+    }
+    CHECK(d->write(nullptr, 0, zip::Flush::Finish, streamed) == zip::Status::End);
+    auto in = zip::Stream::inflater(zip::Format::Brotli);
+    std::string pieces;
+    for (std::size_t i = 0; i + 100 < streamed.size(); i += 100)
+        CHECK(in->write(streamed.data() + i, 100, zip::Flush::None, pieces) == zip::Status::Ok);
+    const std::size_t last = (streamed.size() - 1) / 100 * 100;
+    CHECK(in->write(streamed.data() + last, streamed.size() - last, zip::Flush::Finish, pieces) == zip::Status::End);
+    CHECK(pieces == text);
+    zip::Options o;
+    o.maxOutput = 1000;
+    std::string capped, cut, bad;
+    CHECK(zip::inflate(zip::Format::Brotli, z, capped, o) == zip::Status::TooLarge);
+    CHECK(zip::inflate(zip::Format::Brotli, z.substr(0, z.size() / 2), cut) == zip::Status::Error);
+    const char* message = nullptr;
+    CHECK(zip::inflate(zip::Format::Brotli, "\xff\xff\xff not brotli", bad, {}, &message) == zip::Status::Error);
+    CHECK(message && *message);
+    // A parameter by number: BROTLI_PARAM_LGWIN 10.
+    zip::Options small;
+    small.level = 5;
+    small.params = {{2, 10}};
+    std::string zs, backs;
+    CHECK(zip::deflate(zip::Format::Brotli, text, zs, small) == zip::Status::Ok);
+    CHECK(zip::inflate(zip::Format::Brotli, zs, backs) == zip::Status::Ok);
+    CHECK(backs == text);
+}
+
 int main() { return tst::runAll("zip"); }

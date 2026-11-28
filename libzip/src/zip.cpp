@@ -7,7 +7,15 @@
 #ifdef ZIP_WITH_ZSTD
 #include <zstd.h>
 #endif
+#ifdef ZIP_WITH_BROTLI
+#include <brotli/decode.h>
+#include <brotli/encode.h>
+#endif
+#ifdef ZIP_WITH_LIBDEFLATE
+#include <libdeflate.h>
+#endif
 
+#include <algorithm>
 #include <cstring>
 
 namespace zip {
@@ -21,7 +29,8 @@ struct Stream::Impl
     std::string dictionary;  ///< the stream's own copy: `options.dictionary` views it
     bool ended = false;
     void* zstd = nullptr;  ///< ZSTD_CCtx or ZSTD_DCtx for Format::Zstd; z is unused then
-    std::uint64_t zstdIn = 0, zstdOut = 0;
+    void* brotli = nullptr;  ///< BrotliEncoderState or BrotliDecoderState for Format::Brotli; z is unused then
+    std::uint64_t zstdIn = 0, zstdOut = 0;  ///< the totals of Format::Zstd and Format::Brotli
     std::size_t zstdLast = 0;  ///< ZSTD_decompressStream's last answer: 0 at the end of a frame
 };
 
@@ -34,7 +43,19 @@ bool zstdAvailable() noexcept
 #endif
 }
 
+bool brotliAvailable() noexcept
+{
+#ifdef ZIP_WITH_BROTLI
+    return true;
+#else
+    return false;
+#endif
+}
+
 namespace {
+
+/// Zstd and Brotli keep their own totals; zlib's are in z_stream.
+bool ownTotals(Format f) { return f == Format::Zstd || f == Format::Brotli; }
 
 int bitsFor(Format format, int windowBits, bool deflating)
 {
@@ -43,7 +64,8 @@ int bitsFor(Format format, int windowBits, bool deflating)
         case Format::Gzip: return windowBits + 16;
         case Format::Raw: return -windowBits;
         case Format::Auto: return deflating ? windowBits : windowBits + 32;
-        case Format::Zstd: break;  // not zlib's
+        case Format::Zstd:
+        case Format::Brotli: break;  // not zlib's
     }
     return windowBits;
 }
@@ -82,6 +104,24 @@ std::unique_ptr<Stream> Stream::deflater(Format format, const Options& options)
         return nullptr;
 #endif
     }
+    if (format == Format::Brotli) {
+#ifdef ZIP_WITH_BROTLI
+        i.format = format;
+        i.options = options;
+        BrotliEncoderState* e = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+        if (!e)
+            return nullptr;
+        i.brotli = e;
+        if (options.level >= 0)
+            BrotliEncoderSetParameter(e, BROTLI_PARAM_QUALITY, std::uint32_t(options.level));
+        for (const auto& [k, v] : options.params)
+            if (!BrotliEncoderSetParameter(e, BrotliEncoderParameter(k), v))
+                return nullptr;
+        return s;
+#else
+        return nullptr;
+#endif
+    }
     i.format = format == Format::Auto ? Format::Zlib : format;
     i.options = options;
     i.dictionary = std::string(options.dictionary);
@@ -113,6 +153,21 @@ std::unique_ptr<Stream> Stream::inflater(Format format, const Options& options)
         return nullptr;
 #endif
     }
+    if (format == Format::Brotli) {
+#ifdef ZIP_WITH_BROTLI
+        i.options = options;
+        BrotliDecoderState* d = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+        if (!d)
+            return nullptr;
+        i.brotli = d;
+        for (const auto& [k, v] : options.params)
+            if (!BrotliDecoderSetParameter(d, BrotliDecoderParameter(k), v))
+                return nullptr;
+        return s;
+#else
+        return nullptr;
+#endif
+    }
     i.options = options;
     i.dictionary = std::string(options.dictionary);
     i.options.dictionary = i.dictionary;
@@ -136,6 +191,15 @@ Stream::~Stream()
 #endif
         return;
     }
+    if (impl_->format == Format::Brotli) {
+#ifdef ZIP_WITH_BROTLI
+        if (impl_->deflating)
+            BrotliEncoderDestroyInstance(static_cast<BrotliEncoderState*>(impl_->brotli));
+        else
+            BrotliDecoderDestroyInstance(static_cast<BrotliDecoderState*>(impl_->brotli));
+#endif
+        return;
+    }
     if (impl_->deflating)
         deflateEnd(&impl_->z);
     else
@@ -156,6 +220,17 @@ void Stream::reset()
         return;
     }
 #endif
+#ifdef ZIP_WITH_BROTLI
+    if (impl_->format == Format::Brotli) {
+        // Brotli has no reset: a new state with the same settings.
+        Options o = impl_->options;
+        std::unique_ptr<Stream> fresh = impl_->deflating ? deflater(Format::Brotli, o) : inflater(Format::Brotli, o);
+        if (fresh)
+            std::swap(impl_, fresh->impl_);
+        trailing_ = 0;
+        return;
+    }
+#endif
     if (impl_->deflating)
         deflateReset(&impl_->z);
     else
@@ -164,8 +239,8 @@ void Stream::reset()
     trailing_ = 0;
 }
 
-std::uint64_t Stream::totalIn() const noexcept { return impl_->format == Format::Zstd ? impl_->zstdIn : impl_->z.total_in; }
-std::uint64_t Stream::totalOut() const noexcept { return impl_->format == Format::Zstd ? impl_->zstdOut : impl_->z.total_out; }
+std::uint64_t Stream::totalIn() const noexcept { return ownTotals(impl_->format) ? impl_->zstdIn : impl_->z.total_in; }
+std::uint64_t Stream::totalOut() const noexcept { return ownTotals(impl_->format) ? impl_->zstdOut : impl_->z.total_out; }
 
 #ifdef ZIP_WITH_ZSTD
 namespace {
@@ -235,6 +310,77 @@ Status zstdWrite(Stream::Impl& i, const void* data, std::size_t size, Flush flus
 }  // namespace
 #endif
 
+#ifdef ZIP_WITH_BROTLI
+namespace {
+
+/// Format::Brotli's write. Input after the end of a decoded stream counts as trailing.
+Status brotliWrite(Stream::Impl& i, const void* data, std::size_t size, Flush flush, std::string& out, const char*& message,
+                   std::size_t& trailing)
+{
+    std::uint8_t chunk[64 * 1024];
+    std::size_t availIn = size;
+    const std::uint8_t* nextIn = static_cast<const std::uint8_t*>(data);
+    i.zstdIn += size;
+    if (i.deflating) {
+        auto* e = static_cast<BrotliEncoderState*>(i.brotli);
+        const BrotliEncoderOperation op = flush == Flush::Finish ? BROTLI_OPERATION_FINISH
+            : flush == Flush::None ? BROTLI_OPERATION_PROCESS : BROTLI_OPERATION_FLUSH;
+        for (;;) {
+            std::size_t availOut = sizeof chunk;
+            std::uint8_t* nextOut = chunk;
+            if (!BrotliEncoderCompressStream(e, op, &availIn, &nextIn, &availOut, &nextOut, nullptr)) {
+                message = "brotli encoder error";
+                return Status::Error;
+            }
+            const std::size_t produced = sizeof chunk - availOut;
+            out.append(reinterpret_cast<const char*>(chunk), produced);
+            i.zstdOut += produced;
+            if (op == BROTLI_OPERATION_FINISH ? BrotliEncoderIsFinished(e)
+                                              : availIn == 0 && !BrotliEncoderHasMoreOutput(e))
+                break;
+        }
+        if (op == BROTLI_OPERATION_FINISH) {
+            i.ended = true;
+            return Status::End;
+        }
+        return Status::Ok;
+    }
+    auto* d = static_cast<BrotliDecoderState*>(i.brotli);
+    for (;;) {
+        std::size_t availOut = sizeof chunk;
+        std::uint8_t* nextOut = chunk;
+        const BrotliDecoderResult r = BrotliDecoderDecompressStream(d, &availIn, &nextIn, &availOut, &nextOut, nullptr);
+        const std::size_t produced = sizeof chunk - availOut;
+        if (produced) {
+            if (i.options.maxOutput && i.zstdOut + produced > i.options.maxOutput) {
+                message = "the output would pass the limit";
+                return Status::TooLarge;
+            }
+            out.append(reinterpret_cast<const char*>(chunk), produced);
+            i.zstdOut += produced;
+        }
+        switch (r) {
+            case BROTLI_DECODER_RESULT_ERROR:
+                message = BrotliDecoderErrorString(BrotliDecoderGetErrorCode(d));
+                return Status::Error;
+            case BROTLI_DECODER_RESULT_SUCCESS:
+                i.ended = true;
+                trailing = availIn;
+                return Status::End;
+            case BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: continue;
+            case BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: break;
+        }
+        if (flush == Flush::Finish) {
+            message = "unexpected end of file";
+            return Status::Error;
+        }
+        return Status::Ok;
+    }
+}
+
+}  // namespace
+#endif
+
 Status Stream::write(const void* data, std::size_t size, Flush flush, std::string& out)
 {
     Impl& i = *impl_;
@@ -243,6 +389,15 @@ Status Stream::write(const void* data, std::size_t size, Flush flush, std::strin
         if (i.ended)
             return Status::End;
         return zstdWrite(i, data, size, flush, out, message_);
+    }
+#endif
+#ifdef ZIP_WITH_BROTLI
+    if (i.format == Format::Brotli) {
+        if (i.ended) {
+            trailing_ += size;
+            return Status::End;
+        }
+        return brotliWrite(i, data, size, flush, out, message_, trailing_);
     }
 #endif
     if (i.ended) {
@@ -295,8 +450,111 @@ Status Stream::write(const void* data, std::size_t size, Flush flush, std::strin
     }
 }
 
+#ifdef ZIP_WITH_LIBDEFLATE
+namespace {
+
+/// Whether libdeflate can do this call as zlib would: a 32 KiB window, no dictionary, the default strategy.
+bool libdeflateFits(Format format, const Options& o)
+{
+    return (format == Format::Zlib || format == Format::Gzip || format == Format::Raw || format == Format::Auto)
+        && o.dictionary.empty() && o.windowBits == 15 && o.strategy == 0 && o.level >= -1 && o.level <= 9;
+}
+
+Status fastDeflate(Format format, std::string_view data, std::string& out, const Options& o)
+{
+    libdeflate_compressor* c = libdeflate_alloc_compressor(o.level < 0 ? 6 : o.level);
+    if (!c)
+        return Status::Error;
+    using Bound = std::size_t (*)(libdeflate_compressor*, std::size_t);
+    using Compress = std::size_t (*)(libdeflate_compressor*, const void*, std::size_t, void*, std::size_t);
+    const bool gzip = format == Format::Gzip, raw = format == Format::Raw;
+    const Bound bound = gzip ? libdeflate_gzip_compress_bound : raw ? libdeflate_deflate_compress_bound : libdeflate_zlib_compress_bound;
+    const Compress compress = gzip ? libdeflate_gzip_compress : raw ? libdeflate_deflate_compress : libdeflate_zlib_compress;
+    const std::size_t room = bound(c, data.size());
+    // Not zero-filled: only the pages the output reaches are touched.
+    std::unique_ptr<char[]> buf(new char[room]);
+    const std::size_t n = compress(c, data.data(), data.size(), buf.get(), room);
+    libdeflate_free_compressor(c);
+    if (n == 0)
+        return Status::Error;
+    out.append(buf.get(), n);
+    return Status::Ok;
+}
+
+/// Ok, TooLarge, or Error when zlib must do it (bad or cut data: zlib gives the message).
+Status fastInflate(Format format, std::string_view data, std::string& out, const Options& o)
+{
+    const auto* in = reinterpret_cast<const std::uint8_t*>(data.data());
+    if (format == Format::Auto)
+        format = data.size() >= 2 && in[0] == 0x1f && in[1] == 0x8b ? Format::Gzip : Format::Zlib;
+    // Deflate packs at most 1032 bytes into one: no guess needs to be larger.
+    const std::size_t most = data.size() * 1032 + 64;
+    std::size_t guess = data.size() * 4 + 64;
+    if (format == Format::Gzip && data.size() >= 18) {
+        const std::size_t isize = std::size_t(in[data.size() - 4]) | std::size_t(in[data.size() - 3]) << 8
+            | std::size_t(in[data.size() - 2]) << 16 | std::size_t(in[data.size() - 1]) << 24;
+        guess = isize + 1;  // one byte more: a member that fills the room exactly is not mistaken for a short one
+    }
+    guess = std::min(guess, most);
+    if (o.maxOutput)
+        guess = std::min(guess, o.maxOutput + 1);
+    libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+    if (!d)
+        return Status::Error;
+    const std::size_t base = out.size();
+    std::size_t at = 0, produced = 0;
+    Status st = Status::Ok;
+    for (;;) {
+        std::size_t room = guess;
+        std::size_t used = 0, made = 0;
+        libdeflate_result r;
+        for (;;) {
+            out.resize(base + produced + room);
+            char* dst = out.data() + base + produced;
+            r = format == Format::Gzip ? libdeflate_gzip_decompress_ex(d, in + at, data.size() - at, dst, room, &used, &made)
+                : format == Format::Zlib ? libdeflate_zlib_decompress_ex(d, in + at, data.size() - at, dst, room, &used, &made)
+                : libdeflate_deflate_decompress_ex(d, in + at, data.size() - at, dst, room, &used, &made);
+            if (r != LIBDEFLATE_INSUFFICIENT_SPACE)
+                break;
+            if (o.maxOutput && produced + room > o.maxOutput)
+                break;
+            room *= 2;
+            if (o.maxOutput)
+                room = std::min(room, o.maxOutput - produced + 1);
+        }
+        if (r == LIBDEFLATE_INSUFFICIENT_SPACE) {
+            st = Status::TooLarge;
+            break;
+        }
+        if (r != LIBDEFLATE_SUCCESS) {
+            st = Status::Error;
+            break;
+        }
+        produced += made;
+        at += used;
+        if (o.maxOutput && produced > o.maxOutput) {
+            st = Status::TooLarge;
+            break;
+        }
+        // Another gzip member, as gunzip takes it; any other trailing bytes are ignored, as with zlib.
+        if (format != Format::Gzip || at >= data.size() || in[at] != 0x1f)
+            break;
+        guess = std::min(data.size() - at, std::size_t(1) << 20) * 4 + 64;
+    }
+    libdeflate_free_decompressor(d);
+    out.resize(st == Status::Ok ? base + produced : base);
+    return st;
+}
+
+}  // namespace
+#endif
+
 Status deflate(Format format, std::string_view data, std::string& out, const Options& options)
 {
+#ifdef ZIP_WITH_LIBDEFLATE
+    if (libdeflateFits(format, options))
+        return fastDeflate(format == Format::Auto ? Format::Zlib : format, data, out, options);
+#endif
     auto s = Stream::deflater(format, options);
     if (!s)
         return Status::Error;
@@ -306,6 +564,35 @@ Status deflate(Format format, std::string_view data, std::string& out, const Opt
 
 Status inflate(Format format, std::string_view data, std::string& out, const Options& options, const char** message)
 {
+#ifdef ZIP_WITH_LIBDEFLATE
+    if (libdeflateFits(format, options)) {
+        const Status st = fastInflate(format, data, out, options);
+        if (st != Status::Error) {
+            if (message)
+                *message = st == Status::TooLarge ? "the output would pass the limit" : "";
+            return st;
+        }
+    }
+#endif
+#ifdef ZIP_WITH_ZSTD
+    if (format == Format::Zstd && ZSTD_findFrameCompressedSize(data.data(), data.size()) == data.size()) {
+        // One frame that names its size: decoded straight into place, no chunks.
+        const unsigned long long size = ZSTD_getFrameContentSize(data.data(), data.size());
+        if (size != ZSTD_CONTENTSIZE_UNKNOWN && size != ZSTD_CONTENTSIZE_ERROR && size <= data.size() * 2048ull + 65536) {
+            if (options.maxOutput && size > options.maxOutput) {
+                if (message)
+                    *message = "the output would pass the limit";
+                return Status::TooLarge;
+            }
+            const std::size_t base = out.size();
+            out.resize(base + std::size_t(size));
+            const std::size_t n = ZSTD_decompress(out.data() + base, std::size_t(size), data.data(), data.size());
+            if (!ZSTD_isError(n) && n == size)
+                return Status::Ok;
+            out.resize(base);  // zstd's stream gives the message
+        }
+    }
+#endif
     auto s = Stream::inflater(format, options);
     if (!s)
         return Status::Error;
@@ -328,7 +615,11 @@ Status inflate(Format format, std::string_view data, std::string& out, const Opt
 
 std::uint32_t crc32(std::string_view data, std::uint32_t initial) noexcept
 {
+#ifdef ZIP_WITH_LIBDEFLATE
+    return libdeflate_crc32(initial, data.data(), data.size());
+#else
     return std::uint32_t(::crc32(initial, reinterpret_cast<const Bytef*>(data.data()), uInt(data.size())));
+#endif
 }
 
 }  // namespace zip
