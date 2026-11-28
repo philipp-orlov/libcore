@@ -290,6 +290,9 @@ SizeClassPool::Block SizeClassPool::acquireLarge(std::size_t cls) noexcept {
         counters_.refused.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
+    // A block this large is filled as a whole: with huge pages its first write takes one fault for each 2 MiB.
+    if (options_.hugeLargeBytes != 0 && r.bytes >= options_.hugeLargeBytes)
+        sys::vmAdviseHuge(r.base, r.bytes);
     counters_.mapCalls.fetch_add(1, std::memory_order_relaxed);
     counters_.mappedBytes.fetch_add(r.bytes, std::memory_order_relaxed);
     LargeEntry e;
@@ -347,7 +350,8 @@ void SizeClassPool::releaseLarge(Block block) noexcept {
                 std::memset(e.ptr, 0, block.capacity);
             st.counters.noteRelease();
             // Reserve room under the retention caps; undo if over.
-            bool keep = idleBytes_.fetch_add(e.bytes, std::memory_order_relaxed) + e.bytes <= options_.retainLargeBytes;
+            bool keep = idleBytes_.fetch_add(e.bytes, std::memory_order_relaxed) + e.bytes <= options_.retainLargeBytes &&
+                        (options_.retainBlockMaxBytes == 0 || e.bytes <= options_.retainBlockMaxBytes);
             if (keep && options_.maxIdlePerLargeClass != 0) {   // the all-stripe class count exists only for this cap
                 const std::uint32_t was = idleCount_[e.cls].fetch_add(1, std::memory_order_relaxed);
                 if (was >= options_.maxIdlePerLargeClass) {

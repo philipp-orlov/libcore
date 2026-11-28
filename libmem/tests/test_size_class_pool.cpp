@@ -80,6 +80,49 @@ TEST(retentionCapUnmapsTheExcess) {
     CHECK(s.mappedBytes <= (4u << 20) + 4096);
 }
 
+TEST(blockAboveTheRetainLimitIsUnmappedAtOnce) {
+    PoolOptions o = opts();
+    o.classes = mem::ClassTable::pow2(256, 32u << 20);
+    o.retainLargeBytes = 64 << 20;
+    o.retainBlockMaxBytes = 4 << 20;
+    SizeClassPool pool(o);
+    // A block within the limit stays mapped for the next acquire; a larger one goes back to the OS when released.
+    auto small = pool.acquire(2 << 20);
+    pool.release(small);
+    CHECK_EQ(pool.stats().unmapCalls, 0u);
+    CHECK(pool.idleLargeBytes() >= (2u << 20));
+    auto big = pool.acquire(16 << 20);
+    std::memset(big.data, 1, big.capacity);
+    const auto mapped = pool.stats().mappedBytes;
+    pool.release(big);
+    const auto s = pool.stats();
+    CHECK_EQ(s.unmapCalls, 1u);
+    CHECK(s.mappedBytes + (16u << 20) <= mapped);
+    CHECK(pool.idleLargeBytes() < (4u << 20) + (1u << 20));
+    CHECK_EQ(s.blocksInUse, 0u);
+}
+
+TEST(hugePageAdviceForLargeBlocks) {
+    PoolOptions o = opts();
+    o.classes = mem::ClassTable::pow2(256, 32u << 20);
+    o.hugeLargeBytes = 2 << 20;
+    SizeClassPool pool(o);
+    // The advice changes no behavior: a block at or above the size is written through, released and acquired again.
+    for (const std::size_t bytes : {std::size_t(1) << 20, std::size_t(2) << 20, std::size_t(9) << 20}) {
+        auto b = pool.acquire(bytes);
+        CHECK(b.data != nullptr);
+        CHECK(b.capacity >= bytes);
+        std::memset(b.data, 0x5A, b.capacity);
+        CHECK_EQ(static_cast<unsigned char*>(b.data)[b.capacity - 1], 0x5Au);
+        pool.release(b);
+        auto again = pool.acquire(bytes);
+        std::memset(again.data, 0x33, again.capacity);
+        pool.release(again);
+    }
+    CHECK_EQ(pool.stats().blocksInUse, 0u);
+    CHECK_EQ(pool.stats().misuse, 0u);
+}
+
 TEST(idleLargeBlocksGivePagesBackButKeepTheMapping) {
     SizeClassPool pool(opts());
     auto b = pool.acquire(8 << 20);

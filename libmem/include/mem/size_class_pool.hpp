@@ -33,9 +33,11 @@ struct PoolOptions {
     std::size_t maxLargeBlocks = 4096;                     // live + idle large mappings, hard cap
     std::size_t maxBytes = 0;                              // 0 = unlimited quota on mapped bytes
     std::size_t retainLargeBytes = std::size_t{64} << 20;  // idle large blocks kept mapped
+    std::size_t retainBlockMaxBytes = 0;                   // 0 = no limit; else a larger block is unmapped when released, never kept idle
     std::size_t maxIdlePerLargeClass = 0;                  // 0 = no per-class limit; else idle blocks kept per large class
     std::chrono::milliseconds releaseIdleAfter{250};       // idle large block drops its pages after this
     unsigned borrowClasses = 0;                            // may lend from up to N larger classes when sealed/at quota
+    std::size_t hugeLargeBytes = 0;                        // 0 = off; else a new large mapping of at least this size asks for huge pages
     bool verifyBlocks = true;                              // false: skip the per-block double-free/foreign-pointer checks (small classes)
     bool scrubOnRelease = false;                           // zero blocks when released
     Hooks hooks{};
