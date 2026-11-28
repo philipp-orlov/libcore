@@ -3,10 +3,13 @@
 
 // libhash against the values Bun 1.3.0 gives (Bun.hash.*, generated once): every hash over inputs of 21 lengths that
 // cross each code path, with seed 0 and seed 0xdeadbeef. Byte i of an input of length n is (i * 31 + n * 7 + 13) & 255.
+#include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "hash/hash.hpp"
+#include "hash/md5.hpp"
 #include "mini_test.hpp"
 
 namespace {
@@ -75,6 +78,47 @@ TEST(matchesBun)
         CHECK_EQ(std::uint64_t(hash::cityHash64WithSeed(p, n, seed)), r.v[8]);  // cityHash64
         CHECK_EQ(std::uint64_t(hash::rapidhash(p, n, seed)), r.v[9]);  // rapidhash
     }
+}
+
+namespace {
+
+std::string md5Hex(const std::string& text, std::size_t piece)
+{
+    hash::Md5 m;
+    for (std::size_t i = 0; i < text.size(); i += piece)
+        m.update(text.data() + i, std::min(piece, text.size() - i));
+    std::uint8_t out[hash::Md5::kDigestBytes];
+    m.finish(out);
+    std::string hex;
+    for (std::uint8_t b : out) {
+        hex += "0123456789abcdef"[b >> 4];
+        hex += "0123456789abcdef"[b & 15];
+    }
+    return hex;
+}
+
+}  // namespace
+
+// RFC 1321's test suite, then lengths around the block and padding edges fed in pieces of many sizes.
+TEST(md5)
+{
+    CHECK(md5Hex("", 1) == "d41d8cd98f00b204e9800998ecf8427e");
+    CHECK(md5Hex("a", 1) == "0cc175b9c0f1b6a831c399e269772661");
+    CHECK(md5Hex("abc", 3) == "900150983cd24fb0d6963f7d28e17f72");
+    CHECK(md5Hex("message digest", 64) == "f96b697d7cb7938d525a2f31aaf161d0");
+    CHECK(md5Hex("abcdefghijklmnopqrstuvwxyz", 5) == "c3fcd3d76192e4007dfb496cca67e13b");
+    CHECK(md5Hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", 7) == "d174ab98d277d9f5a5611c2c9f419d9f");
+    CHECK(md5Hex("12345678901234567890123456789012345678901234567890123456789012345678901234567890", 80) ==
+          "57edf4a22be3c955ac49da2e2107b67a");
+    for (std::size_t n : {55u, 56u, 57u, 63u, 64u, 65u, 119u, 120u, 128u, 1000u}) {
+        const std::string text(n, 'x');
+        const std::string whole = md5Hex(text, n);
+        for (std::size_t piece : {1u, 3u, 63u, 64u, 65u, 200u})
+            CHECK(md5Hex(text, piece) == whole);
+    }
+    CHECK(md5Hex(std::string(55, 'x'), 55) == "04364420e25c512fd958a70738aa8f72");
+    CHECK(md5Hex(std::string(64, 'x'), 64) == "c1bb4f81d892b2d57947682aeb252456");
+    CHECK(md5Hex(std::string(1000, 'x'), 1000) == "398533d48111e9f664b1f64cb10c4b63");
 }
 
 int main() { return tst::runAll("hash"); }

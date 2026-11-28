@@ -1,4 +1,4 @@
-add_library(core_hash STATIC src/hash.cpp)
+add_library(core_hash STATIC src/hash.cpp src/md5.cpp)
 add_library(core::hash ALIAS core_hash)
 target_include_directories(core_hash PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(core_hash PUBLIC cxx_std_17)
