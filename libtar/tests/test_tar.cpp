@@ -178,6 +178,29 @@ TEST(readsArchivesMadeByTarInEveryFormat) {
     ::rmdir(dir.c_str());
 }
 
+TEST(modesComeFromTheHeader) {
+    const std::string dir = tmp("modes");
+    ::mkdir(dir.c_str(), 0755);
+    spit(dir + "/run.sh", "#!/bin/sh\n");
+    spit(dir + "/data.txt", "data");
+    ::chmod((dir + "/run.sh").c_str(), 0755);
+    ::chmod((dir + "/data.txt").c_str(), 0640);
+    const std::string archive = tmp("modes.tar");
+    run({"tar", "-C", dir, "-cf", archive, "run.sh", "data.txt"});
+    const std::string bytes = slurp(archive);
+    if (!bytes.empty()) {
+        tar::MemoryReader r(base::Slice(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+        tar::Entry e;
+        CHECK(r.next(e));
+        CHECK_EQ(e.mode, 0755u);
+        CHECK(r.next(e));
+        CHECK_EQ(e.mode, 0640u);
+    }
+    ::unlink(archive.c_str());
+    for (const char* f : {"/run.sh", "/data.txt"}) ::unlink((dir + f).c_str());
+    ::rmdir(dir.c_str());
+}
+
 TEST(hugeSizeUsesPaxAndRoundTrips) {
     std::string bytes;
     auto sink = tar::makeStringSink(&bytes);

@@ -35,6 +35,7 @@ struct Entry {
     std::uint64_t size = 0;
     std::uint64_t mtime = 0;
     std::uint64_t dataOffset = 0; // offset of the payload in the archive
+    std::uint32_t mode = 0644;    // permission bits (07777 of the header's mode)
     char type = '0';              // '0' regular, '5' directory, '2' symlink, ...
     bool regular() const noexcept { return type == '0' || type == '\0' || type == '7'; }
 };

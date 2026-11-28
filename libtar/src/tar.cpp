@@ -70,6 +70,7 @@ std::uint64_t parseNumber(const char* field, std::size_t length, std::uint64_t o
 
 struct Parsed {
     char type = '0';
+    std::uint32_t mode = 0644;
     std::uint64_t size = 0;
     std::uint64_t mtime = 0;
     std::string name;      // ustar prefix + name
@@ -88,6 +89,7 @@ void parseHeader(const unsigned char* block, std::uint64_t offset, Parsed& out) 
     if (stored != unsignedSum && static_cast<std::int64_t>(stored) != signedSum)
         dataLoss("header checksum mismatch", offset);
     out.type = h[156];
+    out.mode = static_cast<std::uint32_t>(parseNumber(h + 100, 8, offset, "mode") & 07777);
     out.size = parseNumber(h + 124, 12, offset, "size");
     out.mtime = parseNumber(h + 136, 12, offset, "mtime");
     const std::string_view name = cString(h, 100);
@@ -384,6 +386,7 @@ bool Reader::next(Entry& entry) {
         entry.size = size;
         entry.mtime = pax.hasMtime ? pax.mtime : h.mtime;
         entry.type = h.type;
+        entry.mode = h.mode;
         entry.dataOffset = offset_;
         payloadLeft_ = size;
         paddingLeft_ = (size + kBlock - 1) / kBlock * kBlock - size;
@@ -445,6 +448,7 @@ bool MemoryReader::next(Entry& entry) {
         entry.size = size;
         entry.mtime = pax.hasMtime ? pax.mtime : h.mtime;
         entry.type = h.type;
+        entry.mode = h.mode;
         entry.dataOffset = pos_;
         // The padding may be missing at the very end of a file that was cut off exactly after the data: tolerated.
         pos_ += std::min<std::uint64_t>(paddedSize, data_.size() - pos_);
