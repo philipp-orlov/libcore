@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -167,9 +168,21 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         cleanup();
         return e;
     }
-    const char* cwd = options.cwd.empty() ? nullptr : options.cwd.c_str();
 
+#if defined(__linux__)
+    // vfork, as glibc's posix_spawn: the child shares the parent's memory until it calls exec, so no page tables are
+    // copied (fork of a large process costs a millisecond and more). The parent waits meanwhile. All signals are blocked
+    // around it, so that no handler of the parent's runs in the child on the shared memory; the child resets the
+    // handlers before it unblocks them.
+    sigset_t allSignals, savedMask;
+    sigfillset(&allSignals);
+    ::pthread_sigmask(SIG_SETMASK, &allSignals, &savedMask);
+    const pid_t pid = ::vfork();
+    if (pid != 0)
+        ::pthread_sigmask(SIG_SETMASK, &savedMask, nullptr);
+#else
     const pid_t pid = ::fork();
+#endif
     if (pid < 0) {
         const int e = errno;
         cleanup();
@@ -204,20 +217,21 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
                 childFail(report[1], errno);
             }
         }
-        // Signals the parent ignored or blocked (the runtime may) are back to their defaults.
-        sigset_t none;
-        sigemptyset(&none);
-        ::sigprocmask(SIG_SETMASK, &none, nullptr);
+        // Signals the parent ignored, handled or blocked (the runtime may) are back to their defaults: the handlers
+        // first, then the mask, which blocks everything until here.
         for (int s = 1; s < 32; ++s)
             if (s != SIGKILL && s != SIGSTOP)
                 ::signal(s, SIG_DFL);
+        sigset_t none;
+        sigemptyset(&none);
+        ::sigprocmask(SIG_SETMASK, &none, nullptr);
         if (options.detached)
             ::setsid();
         if (options.gid >= 0 && ::setgid(gid_t(options.gid)) != 0)
             childFail(report[1], errno);
         if (options.uid >= 0 && ::setuid(uid_t(options.uid)) != 0)
             childFail(report[1], errno);
-        if (cwd && ::chdir(cwd) != 0)
+        if (!options.cwd.empty() && ::chdir(options.cwd.c_str()) != 0)
             childFail(report[1], errno);
         ::execve(program.c_str(), argv.data(), envp.data());
         childFail(report[1], errno);
