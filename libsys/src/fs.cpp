@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -21,6 +22,7 @@
 #endif
 
 #include "sys/errno.hpp"
+#include "sys/vm.hpp"
 
 namespace sys {
 namespace fs {
@@ -421,6 +423,25 @@ int fsync(int fd, bool dataOnly) noexcept
 
 int ftruncate(int fd, std::uint64_t length) noexcept { return err(::ftruncate(fd, off_t(length))); }
 
+namespace {
+
+/// Room in `out` for `total` bytes. A large buffer that is then filled as a whole asks for huge pages before its first
+/// write: one page fault for each 2 MiB, not for each 4 KiB. The pages are the buffer's own mapping when the
+/// allocator gives a block this large one, and go back with it.
+void reserveLarge(std::string& out, std::size_t total)
+{
+    if (total < (std::size_t(2) << 20) || out.capacity() >= total)
+        return;
+    out.reserve(total);
+    const std::size_t page = sys::pageSize();
+    const auto begin = (reinterpret_cast<std::uintptr_t>(out.data()) + page - 1) & ~(std::uintptr_t(page) - 1);
+    const auto end = (reinterpret_cast<std::uintptr_t>(out.data()) + out.capacity()) & ~(std::uintptr_t(page) - 1);
+    if (end > begin)
+        sys::vmAdviseHuge(reinterpret_cast<void*>(begin), end - begin);
+}
+
+}  // namespace
+
 int readFile(const char* path, std::string& out)
 {
     const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -440,6 +461,7 @@ int readFile(const char* path, std::string& out)
     // The size the file says, and one more byte to see the end without a second call; a file that is not regular (or
     // grew) is read on in steps.
     std::size_t capacity = want + 1 > 4096 ? want + 1 : 4096;
+    reserveLarge(out, base + capacity);
     out.resize(base + capacity);
     std::size_t have = 0;
     int result = 0;

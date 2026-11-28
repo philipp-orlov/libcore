@@ -68,7 +68,7 @@ bool ownTotals(Format f) { return f == Format::Zstd || f == Format::Brotli; }
 /// mapping (the allocator gives a block this large one), and go back with it.
 void reserveLarge(std::string& out, std::size_t total)
 {
-    if (total < (std::size_t(4) << 20) || out.capacity() >= total)
+    if (total < (std::size_t(2) << 20) || out.capacity() >= total)
         return;
     out.reserve(total);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
