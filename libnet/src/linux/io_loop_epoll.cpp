@@ -220,9 +220,12 @@ struct IoLoop::Impl
         if (timers.empty())
             return;
 
+        // The first look uses the round's time, not a new clock read: a busy loop does this for every event. A timer
+        // that became due while the handlers ran makes the next wait zero and fires in that round.
+        auto now = roundStart;
         for (size_t fired = 0; fired < timers.capacity(); ++fired) {
             TimerCallback callback;
-            if (!timers.popDue(sched::BasicTimerHeap<std::function<void()>>::Clock::now(), callback))
+            if (!timers.popDue(now, callback))
                 break;
 
             try {
@@ -230,6 +233,7 @@ struct IoLoop::Impl
             } catch (...) {
                 NET_LOG_ERROR("Timer callback threw");
             }
+            now = sched::BasicTimerHeap<std::function<void()>>::Clock::now();
         }
     }
 
