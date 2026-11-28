@@ -71,7 +71,8 @@ bool wouldBlock(int err);
 // Where a listener binds. "" / "0.0.0.0" / "*" is every IPv4 address; "::" is
 // every address of a dual-stack IPv6 socket (IPv4 clients arrive as mapped
 // addresses); an IPv4 or IPv6 literal (brackets optional) binds exactly that
-// address; anything else is resolved with getaddrinfo, preferring IPv4.
+// address; a path ("/..." or "unix:...") is a unix domain socket (POSIX; the
+// port is not used); anything else is resolved with getaddrinfo, preferring IPv4.
 struct ListenAddress
 {
     sockaddr_storage storage{};

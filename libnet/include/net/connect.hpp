@@ -26,6 +26,9 @@ bool numericAddress(const std::string& host, std::uint16_t port, sockaddr_storag
 /// that listens on 0.0.0.0 answers there), else the first. 0, or getaddrinfo's error (for gai_strerror).
 int resolveAddress(const std::string& host, std::uint16_t port, sockaddr_storage& out, socklen_t& length);
 
+/// The address of the unix domain socket at `path`; false when the path is empty or too long.
+bool unixAddress(const std::string& path, sockaddr_storage& out, socklen_t& length);
+
 /// One non-blocking connect. `done(fd, 0)` gives the connected socket (non-blocking, close-on-exec, TCP_NODELAY on);
 /// `done(-1, error)` an errno value (ETIMEDOUT when `timeout` passed first). It runs once, on the loop thread, never
 /// inside `start`. Destroying the object or `cancel` stops a connect in flight: its socket closes and `done` does

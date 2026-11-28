@@ -8,7 +8,10 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+#include <cstddef>
 
 #include <cerrno>
 #include <cstring>
@@ -62,6 +65,18 @@ int resolveAddress(const std::string& host, std::uint16_t port, sockaddr_storage
     length = socklen_t(pick->ai_addrlen);
     ::freeaddrinfo(result);
     return 0;
+}
+
+bool unixAddress(const std::string& path, sockaddr_storage& out, socklen_t& length)
+{
+    out = sockaddr_storage{};
+    auto* a = reinterpret_cast<sockaddr_un*>(&out);
+    if (path.empty() || path.size() >= sizeof(a->sun_path))
+        return false;
+    a->sun_family = AF_UNIX;
+    std::memcpy(a->sun_path, path.data(), path.size());
+    length = socklen_t(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+    return true;
 }
 
 struct TcpConnect::State

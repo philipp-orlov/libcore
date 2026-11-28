@@ -119,4 +119,31 @@ TEST(aPendingReadIsWithdrawn)
     CHECK(!first);
 }
 
+TEST(unixDomainSockets)
+{
+    net::IoLoop loop;
+    const std::string path = "/tmp/libnet-test-" + std::to_string(::getpid()) + ".sock";
+    ::unlink(path.c_str());
+    net::TcpListener listener(loop, path, 0, false);
+    std::shared_ptr<net::TcpConnection> served;
+    listener.asyncAccept([&](net::socket_t fd) {
+        served = std::make_shared<net::TcpConnection>(loop, fd);
+        served->asyncWrite(reinterpret_cast<const unsigned char*>("over unix"), 9, [](net::IoResult) {});
+    });
+    sockaddr_storage address;
+    socklen_t length = 0;
+    CHECK(net::unixAddress(path, address, length));
+    net::TcpConnect connect(loop);
+    int fd = -2;
+    connect.start(address, length, std::chrono::milliseconds(5000), [&](int f, int) { fd = f; });
+    loop.runWhile([&] { return fd == -2; });
+    CHECK(fd >= 0);
+    auto client = std::make_shared<net::TcpConnection>(loop, fd);
+    std::string got;
+    client->asyncRead(nullptr, 0, [&](net::IoResult r) { got.assign(reinterpret_cast<const char*>(r.data), r.bytes); });
+    loop.runWhile([&] { return got.empty(); });
+    CHECK_EQ(got, std::string("over unix"));
+    ::unlink(path.c_str());
+}
+
 int main() { return tst::runAll("connect"); }

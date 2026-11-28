@@ -3,9 +3,11 @@
 
 #include "sys/net.hpp"
 
+#include <cstddef>
 #include <cstring>
 #ifndef _WIN32
 #include <netdb.h>
+#include <sys/un.h>
 #endif
 
 namespace sys {
@@ -17,6 +19,21 @@ bool resolveListenAddress(const std::string& hostText, uint16_t port, ListenAddr
         host = host.substr(1, host.size() - 2);
 
     out = ListenAddress{};
+#ifndef _WIN32
+    if (!host.empty() && (host[0] == '/' || host.rfind("unix:", 0) == 0)) {
+        // A unix domain socket's path.
+        const std::string path = host[0] == '/' ? host : host.substr(5);
+        sockaddr_un address{};
+        if (path.empty() || path.size() >= sizeof(address.sun_path))
+            return false;
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, path.data(), path.size());
+        std::memcpy(&out.storage, &address, sizeof(address));
+        out.length = socklen_t(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+        out.family = AF_UNIX;
+        return true;
+    }
+#endif
     if (host.empty() || host == "0.0.0.0" || host == "*") {
         sockaddr_in address{};
         address.sin_family = AF_INET;
