@@ -458,6 +458,11 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
     io_uring_submit(&impl_->ring);
 }
 
+void IoLoop::setSpin(unsigned)
+{
+    // Not used by this backend: it sleeps at once.
+}
+
 void IoLoop::stop()
 {
     impl_->tasks.close();

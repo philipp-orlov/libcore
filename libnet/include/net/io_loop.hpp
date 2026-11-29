@@ -90,6 +90,12 @@ public:
     struct Impl;
     Impl* impl() { return impl_.get(); }
 
+    // After a round that had work, wait up to `microseconds` for a task posted from another thread before sleeping: the
+    // poster then needs no system call to wake this loop, and this loop none to be woken. For a loop that trades
+    // messages with another thread (a worker's). Readiness of descriptors that comes during the wait is seen when it
+    // ends. 0, the default, sleeps at once. From any thread. The epoll backend spins; the others ignore it.
+    void setSpin(unsigned microseconds);
+
     // Reserved lane that stays available when the normal task queue is full (stop, close, timers of a shutdown).
     void postControl(std::function<void()> callback);
 

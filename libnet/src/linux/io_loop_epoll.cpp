@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#include "base/platform.hpp"
 #include "net/io_loop.hpp"
 #include "sched/task_queue.hpp"
 #include "sched/timer_heap.hpp"
@@ -97,6 +98,7 @@ struct IoLoop::Impl
     // True only while the loop thread is, or is about to be, blocked in
     // epoll_wait: the one state in which a poster has to write the eventfd.
     std::atomic<bool> sleeping{false};
+    std::atomic<unsigned> spinUs{0};  // setSpin (read once a round)
     std::thread::id loopThreadId;
     uint64_t iteration = 0;
     std::chrono::steady_clock::time_point roundStart = std::chrono::steady_clock::now();
@@ -298,7 +300,15 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
     impl_->loopThreadId = std::this_thread::get_id();
     std::vector<epoll_event> events(1024);
 
+    bool hadWork = false;  // the round before ran an event or a task
     while ((!impl_->tasks.closed() || impl_->tasks.hasPending()) && (!keepGoing || keepGoing())) {
+        const unsigned spinUs = impl_->spinUs.load(std::memory_order_relaxed);
+        if (spinUs && hadWork && impl_->deferred.empty() && !impl_->tasks.hasPending()) {
+            // (`sleeping` is down: a poster queues and writes nothing.)
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spinUs);
+            while (!impl_->tasks.hasPending() && std::chrono::steady_clock::now() < until)
+                base::cpuRelax();
+        }
         impl_->sleeping.store(true);
         // Consulted after `sleeping` is raised -- see Impl::wakeUp.
         const int timeoutMs =
@@ -307,6 +317,7 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
                 : impl_->computeTimeoutMilliseconds();
         int n = epoll_wait(impl_->epfd, events.data(), static_cast<int>(events.size()), timeoutMs);
         impl_->sleeping.store(false);
+        hadWork = n > 0 || impl_->tasks.hasPending();
         ++impl_->iteration;
         impl_->roundStart = std::chrono::steady_clock::now();
         if (n < 0) {
@@ -337,6 +348,11 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
         if (!impl_->graveyard.empty())
             impl_->graveyard.clear();
     }
+}
+
+void IoLoop::setSpin(unsigned microseconds)
+{
+    impl_->spinUs.store(microseconds, std::memory_order_relaxed);
 }
 
 void IoLoop::stop()

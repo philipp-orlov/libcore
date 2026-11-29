@@ -273,6 +273,11 @@ std::chrono::steady_clock::time_point IoLoop::now() const
     return impl_->roundStart;
 }
 
+void IoLoop::setSpin(unsigned)
+{
+    // Not used by this backend: it sleeps at once.
+}
+
 void IoLoop::stop()
 {
     impl_->tasks.close();

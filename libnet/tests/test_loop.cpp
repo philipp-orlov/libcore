@@ -283,4 +283,31 @@ TEST(tasksAndTimersQueuedFromTheLoopThreadRun) {
     CHECK_EQ(result.get(), 1000);
 }
 
+// Two loops that spin after work (setSpin) pass a task back and forth: none is lost while the other spins, sleeps or is
+// between the two (a lost wakeup would hang here), and a spinning loop still sees its timers.
+TEST(spinningLoopsTradeTasksWithNoneLost) {
+    Loop a, b;
+    a.loop.setSpin(50);
+    b.loop.setSpin(5);
+    std::promise<int> done;
+    std::atomic<int> trips{0};
+    std::function<void()> toA, toB;
+    toB = [&] { b.loop.post(toA); };
+    toA = [&] {
+        const int n = ++trips;
+        if (n == 10000) {
+            a.loop.addTimer(2ms, [&] { done.set_value(trips.load()); });
+            return;
+        }
+        // Now and then the other loop has gone to sleep first.
+        if (n % 1000 == 0)
+            std::this_thread::sleep_for(1ms);
+        a.loop.post(toB);
+    };
+    a.loop.post(toB);
+    auto result = done.get_future();
+    CHECK(result.wait_for(20s) == std::future_status::ready);
+    CHECK_EQ(result.get(), 10000);
+}
+
 int main() { return tst::runAll("net_loop"); }
