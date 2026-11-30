@@ -453,12 +453,12 @@ void emit(Sink& sink, const Json& value)
 class Parser
 {
 public:
-    explicit Parser(std::string_view text) : text_(text) {}
+    Parser(std::string_view text, const Json::Limits& limits) : text_(text), limits_(limits) {}
 
     bool parseDocument(Json& out, std::string& error)
     {
-        if (text_.size() > 16 * 1024 * 1024)
-            return fail(error, "JSON document exceeds 16 MiB");
+        if (text_.size() > limits_.maxBytes)
+            return fail(error, "JSON document exceeds " + std::to_string(limits_.maxBytes) + " bytes");
 
         skipWhitespace();
         if (!parseValue(out, error))
@@ -476,6 +476,7 @@ private:
     size_t pos_ = 0;
     size_t depth_ = 0;
     size_t nodes_ = 0;
+    Json::Limits limits_;
 
     bool fail(std::string& error, std::string_view message)
     {
@@ -508,7 +509,7 @@ private:
 
     bool parseValue(Json& out, std::string& error)
     {
-        if (depth_ == 64 || ++nodes_ > 100000)
+        if (depth_ == 64 || ++nodes_ > limits_.maxValues)
             return fail(error, "JSON structure limit exceeded");
 
         struct DepthGuard
@@ -929,7 +930,12 @@ void Json::trimCache() noexcept
 
 bool Json::parse(std::string_view text, Json& out, std::string& error)
 {
-    Parser parser(text);
+    return parse(text, out, error, Limits());
+}
+
+bool Json::parse(std::string_view text, Json& out, std::string& error, const Limits& limits)
+{
+    Parser parser(text, limits);
     return parser.parseDocument(out, error);
 }
 

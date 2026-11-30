@@ -117,6 +117,15 @@ public:
     // JSON bodies are already fully buffered by the time a handler sees them.
     static bool parse(std::string_view text, Json& out, std::string& error);
 
+    // What one parse accepts: a guard for text from outside. The defaults suit requests and configuration; a caller
+    // that reads a large document it trusts more (an npm packument of 10 MB and 400,000 values) gives more.
+    struct Limits
+    {
+        size_t maxBytes = 16 * 1024 * 1024;
+        size_t maxValues = 100000;
+    };
+    static bool parse(std::string_view text, Json& out, std::string& error, const Limits& limits);
+
     Type type() const
     {
         // The 64-bit integer alternative (last) is a number too.
