@@ -37,16 +37,14 @@ public:
         return delay >= maximum ? Clock::time_point::max() : now + delay;
     }
 
-    explicit BasicTimerHeap(size_t capacity)
+    // `capacity`: the most timers armed at once. The slots are made as they are needed, from 64 and twice as many each time:
+    // a loop made with room for thousands of timers costs no more at its start than one with room for few.
+    explicit BasicTimerHeap(size_t capacity) : limit_(capacity)
     {
         if (!capacity || capacity > std::numeric_limits<uint32_t>::max())
             throw std::invalid_argument("invalid timer capacity");
 
-        slots_.resize(capacity);
-        heap_.reserve(capacity);
-        free_.reserve(capacity);
-        for (size_t remaining = capacity; remaining; --remaining)
-            free_.push_back(remaining - 1);
+        grow(std::min<size_t>(capacity, 64));
     }
 
     uint64_t tryAdd(Clock::time_point when, Callback callback)
@@ -55,8 +53,11 @@ public:
             return 0;
 
         std::lock_guard<std::mutex> lock(mutex_);
-        if (free_.empty())
-            return 0;
+        if (free_.empty()) {
+            if (slots_.size() == limit_)
+                return 0;
+            grow(std::min(limit_, slots_.size() * 2));
+        }
 
         const size_t index = free_.back();
         free_.pop_back();
@@ -139,7 +140,7 @@ public:
             std::chrono::ceil<std::chrono::milliseconds>(when - now).count()));
     }
 
-    size_t capacity() const noexcept { return slots_.size(); }
+    size_t capacity() const noexcept { return limit_; }
 
     // Lock-free: lets a loop skip the clock read and the lock when nothing
     // is armed, which on a busy loop is most rounds.
@@ -154,6 +155,17 @@ private:
         uint32_t generation = 0;
         bool active = false;
     };
+
+    // Slots up to `size`, the new ones free (the lowest index first out).
+    void grow(size_t size)
+    {
+        const size_t had = slots_.size();
+        slots_.resize(size);
+        heap_.reserve(size);
+        free_.reserve(size);
+        for (size_t remaining = size; remaining > had; --remaining)
+            free_.push_back(remaining - 1);
+    }
 
     size_t find(uint64_t id) const noexcept
     {
@@ -224,6 +236,7 @@ private:
 
     mutable std::mutex mutex_;
     std::atomic<size_t> armed_{0};
+    size_t limit_ = 0;  ///< the capacity asked for
     std::vector<Slot> slots_;
     std::vector<size_t> heap_;
     std::vector<size_t> free_;
