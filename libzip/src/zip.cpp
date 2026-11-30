@@ -602,7 +602,10 @@ Status inflate(Format format, std::string_view data, std::string& out, const Opt
     if (format == Format::Zstd && ZSTD_findFrameCompressedSize(data.data(), data.size()) == data.size()) {
         // One frame that names its size: decoded straight into place, no chunks.
         const unsigned long long size = ZSTD_getFrameContentSize(data.data(), data.size());
-        if (size != ZSTD_CONTENTSIZE_UNKNOWN && size != ZSTD_CONTENTSIZE_ERROR && size <= data.size() * 2048ull + 65536) {
+        // A size the frame names is believed up to 256 MiB whatever the ratio (text of one repeated line packs 10,000 to 1),
+        // and past it up to 2,048 to 1: a forged header asks for no more than that.
+        if (size != ZSTD_CONTENTSIZE_UNKNOWN && size != ZSTD_CONTENTSIZE_ERROR &&
+            (size <= (256ull << 20) || size <= data.size() * 2048ull + 65536)) {
             if (options.maxOutput && size > options.maxOutput) {
                 if (message)
                     *message = "the output would pass the limit";
