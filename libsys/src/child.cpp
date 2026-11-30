@@ -143,14 +143,17 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
     }
 
     int pipes[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
-    int devNull = -1;
+    // volatile: it lives across vfork, and GCC (-Wclobbered) cannot see that the child only reads it.
+    volatile int devNull = -1;
     int report[2] = {-1, -1};
     auto cleanup = [&] {
         for (auto& p : pipes) {
             closeFd(p[0]);
             closeFd(p[1]);
         }
-        closeFd(devNull);
+        int nullFd = devNull;
+        closeFd(nullFd);
+        devNull = nullFd;
         closeFd(report[0]);
         closeFd(report[1]);
     };
