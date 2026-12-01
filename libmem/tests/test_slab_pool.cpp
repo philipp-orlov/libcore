@@ -12,6 +12,7 @@
 #include "bench/alloc_budget.hpp"
 #include "mem/slab_pool.hpp"
 #include "mini_test.hpp"
+#include "sys/vm.hpp"
 
 using mem::SlabPool;
 using mem::SlabPoolOptions;
@@ -83,6 +84,52 @@ TEST(blocksUnderSixtyFourBytes) {
     bool threw = false;
     try { SlabPool pool(opts(24)); } catch (const base::Error&) { threw = true; }
     CHECK(threw);
+}
+
+TEST(poolsOfManySizesTakeSlabsFromOneSource) {
+    mem::SlabSource source(64 << 10);
+    // The registries of the pools in memory of the caller's, as a parent of many pools gives them.
+    std::vector<std::atomic<std::uintptr_t>> registries(3 * SlabPool::registryEntries(64));
+    {
+        std::vector<std::unique_ptr<SlabPool>> pools;
+        std::size_t at = 0;
+        for (const std::size_t block : {std::size_t{16}, std::size_t{256}, std::size_t{4096}}) {
+            SlabPoolOptions o = opts(block);
+            o.source = &source;
+            o.registry = registries.data() + at++ * SlabPool::registryEntries(64);
+            pools.push_back(std::make_unique<SlabPool>(o));
+        }
+        std::set<std::uintptr_t> slabs;
+        std::vector<std::pair<SlabPool*, void*>> held;
+        for (int round = 0; round < 40; ++round)
+            for (auto& pool : pools) {
+                void* p = pool->tryAcquire();
+                CHECK(p != nullptr);
+                CHECK(pool->owns(p));
+                std::memset(p, 0x5a, pool->blockBytes());
+                slabs.insert(reinterpret_cast<std::uintptr_t>(p) & ~std::uintptr_t{(64 << 10) - 1});
+                held.emplace_back(pool.get(), p);
+            }
+        CHECK(slabs.size() >= 5);   // 40 blocks of 4096 bytes are three slabs; the other pools one each
+        for (auto& [pool, p] : held) {
+            for (auto& other : pools)
+                CHECK_EQ(other->owns(p), other.get() == pool);
+            CHECK(pool->release(p));
+        }
+        SlabPoolOptions large = opts(8192);
+        large.slabBytes = 256 << 10;   // not the source's size: this pool maps its own slabs
+        large.source = &source;
+        SlabPool own(large);
+        void* p = own.tryAcquire();
+        CHECK(p != nullptr);
+        CHECK(own.release(p));
+    }
+    // The pools are gone with their slabs; the source still gives slabs, and lets go of the rest when it ends.
+    void* slab = source.take();
+    CHECK(slab != nullptr);
+    CHECK_EQ(reinterpret_cast<std::uintptr_t>(slab) % (64 << 10), 0u);
+    std::memset(slab, 1, 64 << 10);
+    sys::vmUnmap(slab, 64 << 10);
 }
 
 TEST(misuseIsDetectedAndContained) {

@@ -24,6 +24,27 @@
 
 namespace mem {
 
+// Slabs of one size for several pools, mapped 16 at a time: pools of many block sizes that take a slab or two each
+// then cost one mapping call for every 16 slabs. A pool unmaps the slabs it took; the source unmaps what it has not
+// given out. It must outlive the pools.
+class SlabSource {
+public:
+    explicit SlabSource(std::size_t slabBytes) noexcept : slabBytes_(slabBytes) {}
+    ~SlabSource();
+    SlabSource(const SlabSource&) = delete;
+    SlabSource& operator=(const SlabSource&) = delete;
+
+    std::size_t slabBytes() const noexcept { return slabBytes_; }
+    // Zero-filled memory of slabBytes(), aligned to slabBytes(), or nullptr when the OS refuses.
+    void* take() noexcept;
+
+private:
+    const std::size_t slabBytes_;
+    std::mutex mu_;
+    unsigned char* at_ = nullptr;
+    unsigned char* end_ = nullptr;
+};
+
 struct SlabPoolOptions {
     std::size_t blockBytes = 256;          // multiple of 64, or 16, 32 or 48
     std::size_t slabBytes = 256u << 10;    // power of two, >= 16 * blockBytes
@@ -35,6 +56,10 @@ struct SlabPoolOptions {
     bool scrubOnRelease = false;           // zero released blocks (tenant isolation)
     Hooks hooks{};
     std::atomic<std::uint64_t>* sharedMapped = nullptr;  // mapped-bytes quota counter shared with a parent pool
+    SlabSource* source = nullptr;          // where slabs come from when its slabBytes() is this pool's; null: mapped one by one
+    // Zero-filled memory for the slab registry, SlabPool::registryEntries(maxSlabs) entries, that outlives the pool
+    // (a parent with many pools maps all of them at once); null: the pool maps its own.
+    std::atomic<std::uintptr_t>* registry = nullptr;
     const char* name = "slab";
 };
 
@@ -65,6 +90,8 @@ public:
     std::size_t blockBytes() const noexcept { return blockBytes_; }
     std::size_t blocksPerSlab() const noexcept { return blocksPerSlab_; }
     bool owns(const void* p) const noexcept;
+    // Entries of the slab registry of a pool with this maxSlabs (see SlabPoolOptions::registry).
+    static std::size_t registryEntries(std::size_t maxSlabs) noexcept;
     // Exact for every counter except peakBlocksInUse, which is sampled when thread caches refill or flush (it is
     // within threads x threadCacheBlocks of the true peak).
     Stats stats() const noexcept;
@@ -112,7 +139,7 @@ private:
     std::unique_ptr<Shard[]> shards_;
 
     std::atomic<std::uintptr_t>* registry_ = nullptr;  // set in the constructor, never changes   // open-addressing hash of slab bases
-    std::size_t registryMask_ = 0, registryBytes_ = 0;
+    std::size_t registryMask_ = 0, registryBytes_ = 0;   // registryBytes_ 0: the registry is the caller's
     std::mutex growMu_;                                 // serialises slab creation + registry insertion
     std::atomic<std::size_t> slabs_{0};
     std::atomic<bool> sealed_{false};
@@ -123,6 +150,7 @@ private:
     std::atomic<std::uint64_t>* mapped_;
     const unsigned cacheBlocks_;
     const std::uint64_t gen_;                // unique for the life of the process; a stale thread slot never matches
+    SlabSource* const source_;               // null: slabs are mapped one by one
     ThreadSlot* slotHead_ = nullptr;         // registered thread slots, guarded by the global cache mutex
     std::atomic<std::int64_t> retiredInUse_{0};     // acquires - releases of threads that have exited
     std::atomic<std::uint64_t> retiredAcquires_{0}, retiredReleases_{0};

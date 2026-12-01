@@ -32,6 +32,13 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
         }
     smallCount_ = firstLargeClass_;
     if (smallCount_) {
+        // One mapping for the slab registries of all the classes (virtual memory: a class that maps no slab touches none
+        // of it), and one source of slabs for the classes whose slabs are of the common size.
+        const std::size_t registryEntries = SlabPool::registryEntries(options_.maxSlabsPerClass);
+        const sys::VmRegion reg = sys::vmMap(smallCount_ * registryEntries * sizeof(std::atomic<std::uintptr_t>));
+        registries_ = reg.base;
+        registriesBytes_ = reg.bytes;
+        slabSource_.reset(new SlabSource(options_.slabBytes));
         // SlabPool is neither movable nor copyable: construct in place in one raw block (setup time only).
         smallStorage_ = ::operator new(sizeof(SlabPool) * smallCount_);
         auto* arr = static_cast<SlabPool*>(smallStorage_);
@@ -51,6 +58,8 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
                 so.hooks = options_.hooks;
                 so.threadCacheBlocks = options_.threadCacheBlocks;
                 so.sharedMapped = &mapped_;
+                so.source = slabSource_.get();
+                so.registry = static_cast<std::atomic<std::uintptr_t>*>(registries_) + built * registryEntries;
                 so.name = options_.name;
                 new (arr + built) SlabPool(so);
             }
@@ -58,6 +67,7 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
             for (std::size_t i = 0; i < built; ++i)
                 arr[i].~SlabPool();
             ::operator delete(smallStorage_);
+            sys::vmUnmap(registries_, registriesBytes_);
             throw;
         }
     }
@@ -87,17 +97,20 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
     const sys::VmRegion sr = sys::vmMap(stripeCount_ * sizeof(LargeStripe));
     stripes_ = static_cast<LargeStripe*>(sr.base);
     stripeBytes_ = sr.bytes;
+    // The three tables of every stripe in one mapping, each on its own pages.
+    const std::size_t entriesBytes = sys::roundUpToPage(maxLarge * sizeof(LargeEntry));
+    const std::size_t indexBytes = sys::roundUpToPage(cap * sizeof(IndexEntry));
+    const std::size_t freeSlotsBytes = sys::roundUpToPage(maxLarge * sizeof(std::uint32_t));
+    const std::size_t perStripe = entriesBytes + indexBytes + freeSlotsBytes;
+    const sys::VmRegion tables = sys::vmMap(stripeCount_ * perStripe);
+    tables_ = tables.base;
+    tablesBytes_ = tables.bytes;
     for (std::size_t k = 0; k < stripeCount_; ++k) {
         LargeStripe* st = new (stripes_ + k) LargeStripe();
-        const sys::VmRegion e = sys::vmMap(maxLarge * sizeof(LargeEntry));
-        const sys::VmRegion ix = sys::vmMap(cap * sizeof(IndexEntry));
-        const sys::VmRegion fs = sys::vmMap(maxLarge * sizeof(std::uint32_t));
-        st->entries = static_cast<LargeEntry*>(e.base);   // zero filled == all empty
-        st->index = static_cast<IndexEntry*>(ix.base);
-        st->freeSlots = static_cast<std::uint32_t*>(fs.base);
-        entriesBytes_ = e.bytes;
-        indexBytes_ = ix.bytes;
-        freeSlotsBytes_ = fs.bytes;
+        unsigned char* at = static_cast<unsigned char*>(tables_) + k * perStripe;
+        st->entries = reinterpret_cast<LargeEntry*>(at);   // zero filled == all empty
+        st->index = reinterpret_cast<IndexEntry*>(at + entriesBytes);
+        st->freeSlots = reinterpret_cast<std::uint32_t*>(at + entriesBytes + indexBytes);
     }
 }
 
@@ -107,11 +120,9 @@ SizeClassPool::~SizeClassPool() {
         for (std::size_t i = 0; i < entriesPerStripe_; ++i)
             if (st.entries[i].ptr)
                 sys::vmUnmap(st.entries[i].ptr, st.entries[i].bytes);
-        sys::vmUnmap(st.entries, entriesBytes_);
-        sys::vmUnmap(st.index, indexBytes_);
-        sys::vmUnmap(st.freeSlots, freeSlotsBytes_);
         st.~LargeStripe();
     }
+    sys::vmUnmap(tables_, tablesBytes_);
     sys::vmUnmap(stripes_, stripeBytes_);
     for (std::size_t t = 0; t < radixTop_; ++t)
         if (auto* leaf = radix_[t].load(std::memory_order_relaxed))
@@ -121,6 +132,8 @@ SizeClassPool::~SizeClassPool() {
     for (std::size_t i = 0; i < smallCount_; ++i)
         arr[i].~SlabPool();
     ::operator delete(smallStorage_);
+    if (registries_)
+        sys::vmUnmap(registries_, registriesBytes_);
 }
 
 SizeClassPool& SizeClassPool::global() {

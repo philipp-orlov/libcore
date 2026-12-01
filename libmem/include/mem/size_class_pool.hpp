@@ -127,6 +127,9 @@ private:
     std::unique_ptr<SlabPool[]> small_;   // never constructed with the vector/heap in steady state
     std::size_t smallCount_ = 0;
     void* smallStorage_ = nullptr;
+    void* registries_ = nullptr;          // the slab registries of the small classes: one mapping
+    std::size_t registriesBytes_ = 0;
+    std::unique_ptr<SlabSource> slabSource_;   // destroyed after the slab pools (the destructor's body ends them)
 
     // Large blocks.
     LargeStripe* stripes_ = nullptr;      // off-heap (vmMap), stripeCount_ entries
@@ -135,7 +138,8 @@ private:
     unsigned radixShift_ = 12;
     std::size_t stripeCount_ = 1, stripeMask_ = 0, stripeBytes_ = 0;
     std::size_t entriesPerStripe_ = 0, indexMask_ = 0;
-    std::size_t entriesBytes_ = 0, indexBytes_ = 0, freeSlotsBytes_ = 0;   // per stripe
+    void* tables_ = nullptr;              // the entries, index and free slots of every stripe: one mapping
+    std::size_t tablesBytes_ = 0;
     alignas(64) std::atomic<std::size_t> largeLive_{0};
     std::atomic<std::size_t> idleBytes_{0};                                     // == counters_.retainedBytes
     std::atomic<std::uint32_t> idleCount_[ClassTable::kMaxClasses] = {};       // all stripes; for maxIdlePerLargeClass

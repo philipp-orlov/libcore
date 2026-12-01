@@ -130,20 +130,56 @@ SlabPool::SlabPool(const SlabPoolOptions& o)
       name_(o.name),
       mapped_(o.sharedMapped ? o.sharedMapped : &ownMapped_),
       cacheBlocks_(std::min<unsigned>(o.threadCacheBlocks, kMaxMag)),
-      gen_(g_nextGeneration.fetch_add(1, std::memory_order_relaxed)) {
+      gen_(g_nextGeneration.fetch_add(1, std::memory_order_relaxed)),
+      source_(o.source && o.source->slabBytes() == o.slabBytes ? o.source : nullptr) {
     if (o.blockBytes == 0 || o.blockBytes % (o.blockBytes < 64 ? 16 : 64) != 0)
         throw base::Error(base::Code::InvalidArgument, "SlabPool: blockBytes must be a multiple of 64, or 16, 32 or 48");
     if (!isPow2(o.slabBytes) || o.slabBytes < o.blockBytes * 16 || o.slabBytes < sys::pageSize())
         throw base::Error(base::Code::InvalidArgument, "SlabPool: slabBytes must be a power of two >= 16 blocks");
     shards_.reset(new Shard[shardCount_]);
     // The slab registry: virtual memory only; untouched pages cost nothing until slabs are registered.
-    std::size_t cap = 16;
-    while (cap < maxSlabs_ * 2)
-        cap <<= 1;
+    const std::size_t cap = registryEntries(maxSlabs_);
+    registryMask_ = cap - 1;
+    if (o.registry) {
+        registry_ = o.registry;
+        return;
+    }
     const sys::VmRegion r = sys::vmMap(cap * sizeof(std::atomic<std::uintptr_t>));
     registry_ = static_cast<std::atomic<std::uintptr_t>*>(r.base);  // zero filled: all empty
-    registryMask_ = cap - 1;
     registryBytes_ = r.bytes;
+}
+
+std::size_t SlabPool::registryEntries(std::size_t maxSlabs) noexcept {
+    std::size_t cap = 16;
+    while (cap < (maxSlabs ? maxSlabs : 1) * 2)
+        cap <<= 1;
+    return cap;
+}
+
+SlabSource::~SlabSource() {
+    if (at_ < end_)
+        sys::vmUnmap(at_, static_cast<std::size_t>(end_ - at_));
+}
+
+void* SlabSource::take() noexcept {
+#if defined(_WIN32)
+    return sys::tryVmMapAligned(slabBytes_, slabBytes_).base;   // a part of a mapping cannot be released there
+#else
+    constexpr std::size_t kSlabsPerMapping = 16;
+    std::lock_guard<std::mutex> g(mu_);
+    if (at_ == end_) {
+        const sys::VmRegion r = sys::tryVmMapAligned(kSlabsPerMapping * slabBytes_, slabBytes_);
+        if (!r.base)
+            return sys::tryVmMapAligned(slabBytes_, slabBytes_).base;   // short of address space: one, if that still fits
+        // Slabs are touched a block at a time: no huge page for a block of 64 bytes (a slab mapped alone is too small for one).
+        sys::vmAdviseNoHuge(r.base, r.bytes);
+        at_ = static_cast<unsigned char*>(r.base);
+        end_ = at_ + r.bytes;
+    }
+    void* slab = at_;
+    at_ += slabBytes_;
+    return slab;
+#endif
 }
 
 SlabPool::~SlabPool() {
@@ -163,7 +199,8 @@ SlabPool::~SlabPool() {
             mapped_->fetch_sub(slabBytes_, std::memory_order_relaxed);
         }
     }
-    sys::vmUnmap(registry_, registryBytes_);
+    if (registryBytes_)
+        sys::vmUnmap(registry_, registryBytes_);
 }
 
 unsigned SlabPool::shardIndex() const noexcept { return threadId() % shardCount_; }
@@ -204,7 +241,7 @@ SlabPool::Slab* SlabPool::mapSlab() noexcept {
         reportExhausted(hooks_, name_, slabBytes_);
         return nullptr;
     }
-    const sys::VmRegion r = sys::tryVmMapAligned(slabBytes_, slabBytes_);
+    const sys::VmRegion r = source_ ? sys::VmRegion{source_->take(), slabBytes_} : sys::tryVmMapAligned(slabBytes_, slabBytes_);
     if (!r.base)
         return nullptr;
     counters_.mapCalls.fetch_add(1, std::memory_order_relaxed);
