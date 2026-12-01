@@ -17,9 +17,10 @@ public:
 
     // 256, 512, 1024 ... (every power of two between min and max, both rounded up to powers of two).
     static ClassTable pow2(std::size_t minBytes, std::size_t maxBytes);
-    // Four classes per octave: 1,1.25,1.5,1.75 x 2^k (min/max rounded up to a multiple of 64 and the grid).
+    // Four classes per octave from 256 bytes: 1,1.25,1.5,1.75 x 2^k. Below that 64, 128 and 192, and under 64 bytes
+    // 16, 32 and 48. From the first of these that is not below min to the first that is not below max.
     static ClassTable quarterSteps(std::size_t minBytes, std::size_t maxBytes);
-    // Explicit ascending sizes (each a multiple of 64).
+    // Explicit ascending sizes (each a multiple of 64, or of 16 under 64 bytes).
     static ClassTable custom(std::initializer_list<std::size_t> sizes);
     static ClassTable custom(const std::size_t* sizes, std::size_t count);
 

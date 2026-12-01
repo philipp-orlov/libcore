@@ -131,8 +131,8 @@ SlabPool::SlabPool(const SlabPoolOptions& o)
       mapped_(o.sharedMapped ? o.sharedMapped : &ownMapped_),
       cacheBlocks_(std::min<unsigned>(o.threadCacheBlocks, kMaxMag)),
       gen_(g_nextGeneration.fetch_add(1, std::memory_order_relaxed)) {
-    if (o.blockBytes < 64 || o.blockBytes % 64 != 0)
-        throw base::Error(base::Code::InvalidArgument, "SlabPool: blockBytes must be a multiple of 64");
+    if (o.blockBytes == 0 || o.blockBytes % (o.blockBytes < 64 ? 16 : 64) != 0)
+        throw base::Error(base::Code::InvalidArgument, "SlabPool: blockBytes must be a multiple of 64, or 16, 32 or 48");
     if (!isPow2(o.slabBytes) || o.slabBytes < o.blockBytes * 16 || o.slabBytes < sys::pageSize())
         throw base::Error(base::Code::InvalidArgument, "SlabPool: slabBytes must be a power of two >= 16 blocks");
     shards_.reset(new Shard[shardCount_]);

@@ -45,6 +45,41 @@ TEST(sizeIsTheSizeOfTheStandardContainer) {
     static_assert(sizeof(Alloc<int>) == 1);
 }
 
+namespace {
+mem::SizeClassPool& smallPool() {
+    static mem::SizeClassPool* pool = [] {
+        mem::PoolOptions options;
+        options.classes = mem::ClassTable::quarterSteps(16, std::size_t{1} << 20);
+        options.smallLimit = std::size_t{16} << 10;
+        options.name = "test-small";
+        return new mem::SizeClassPool(options);
+    }();
+    return *pool;
+}
+struct alignas(32) Wide {
+    char bytes[32];
+};
+}  // namespace
+
+TEST(aPoolWithSmallClassesKeepsTheAlignmentOfTheType) {
+    // A block under 64 bytes is 16-byte aligned; a type that needs more gets a block of 64.
+    mem::PoolAllocator<Wide, &smallPool> wide;
+    mem::PoolAllocator<long, &smallPool> narrow;
+    std::vector<Wide*> held;
+    for (int i = 0; i < 200; ++i) {
+        Wide* w = wide.allocate(1);
+        CHECK_EQ(reinterpret_cast<std::uintptr_t>(w) % alignof(Wide), 0u);
+        held.push_back(w);
+        long* n = narrow.allocate(1);
+        CHECK_EQ(reinterpret_cast<std::uintptr_t>(n) % 16, 0u);
+        *n = i;
+        narrow.deallocate(n, 1);
+    }
+    for (Wide* w : held)
+        wide.deallocate(w, 1);
+    CHECK_EQ(smallPool().stats().blocksInUse, 0u);
+}
+
 TEST(steadyStateStaysOutOfTheProcessHeap) {
     Str text;
     Vec<int> numbers;

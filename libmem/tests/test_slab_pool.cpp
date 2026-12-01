@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "base/status.hpp"
 #include "bench/alloc_budget.hpp"
 #include "mem/slab_pool.hpp"
 #include "mini_test.hpp"
@@ -51,6 +52,37 @@ TEST(blocksAreAlignedDistinctAndReusable) {
     for (int i = 0; i < 1000; ++i)
         CHECK(pool.tryAcquire() != nullptr);   // all served from the free lists
     CHECK_EQ(pool.stats().mapCalls, mapsBefore);
+}
+
+TEST(blocksUnderSixtyFourBytes) {
+    for (const std::size_t block : {std::size_t{16}, std::size_t{32}, std::size_t{48}}) {
+        SlabPool pool(opts(block));
+        g_misuse = 0;
+        std::set<void*> seen;
+        std::vector<void*> blocks;
+        for (int i = 0; i < 5000; ++i) {
+            void* p = pool.tryAcquire();
+            CHECK(p != nullptr);
+            CHECK_EQ(reinterpret_cast<std::uintptr_t>(p) % 16, 0u);
+            CHECK(seen.insert(p).second);
+            std::memset(p, 0xAB, block);
+            blocks.push_back(p);
+        }
+        // Next to each other: a block takes its own size of the slab.
+        CHECK(pool.stats().mappedBytes <= ((5000 * block + (64u << 10)) / (64u << 10) + 1) * (64u << 10));
+        for (void* p : blocks)
+            CHECK(pool.release(p));
+        CHECK(!pool.release(blocks[0]));   // double free
+        CHECK_EQ(g_misuse.load(), 1);
+        const auto mapsBefore = pool.stats().mapCalls;
+        seen.clear();
+        for (int i = 0; i < 5000; ++i)
+            CHECK(seen.insert(pool.tryAcquire()).second);   // all from the free lists, each once
+        CHECK_EQ(pool.stats().mapCalls, mapsBefore);
+    }
+    bool threw = false;
+    try { SlabPool pool(opts(24)); } catch (const base::Error&) { threw = true; }
+    CHECK(threw);
 }
 
 TEST(misuseIsDetectedAndContained) {

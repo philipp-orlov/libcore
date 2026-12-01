@@ -53,6 +53,28 @@ TEST(capacitiesAndAlignment) {
     CHECK(threw);
 }
 
+TEST(classesUnderSixtyFourBytes) {
+    mem::PoolOptions o = opts();
+    o.classes = mem::ClassTable::quarterSteps(16, 8u << 20);
+    SizeClassPool pool(o);
+    std::vector<SizeClassPool::Block> held;
+    for (std::size_t n : {1u, 16u, 17u, 32u, 33u, 48u, 49u, 64u, 65u, 129u, 193u, 257u}) {
+        for (int i = 0; i < 300; ++i) {
+            auto b = pool.acquire(n);
+            CHECK(b.capacity >= n);
+            CHECK_EQ(b.capacity, n <= 64 ? (n + 15) / 16 * 16 : n <= 256 ? (n + 63) / 64 * 64 : std::size_t{320});
+            CHECK_EQ(reinterpret_cast<std::uintptr_t>(b.data) % (b.capacity < 64 ? 16 : 64), 0u);
+            std::memset(b.data, int(n), b.capacity);
+            held.push_back(b);
+        }
+    }
+    for (const auto& b : held) {
+        CHECK_EQ(static_cast<unsigned char*>(b.data)[b.capacity - 1], static_cast<unsigned char*>(b.data)[0]);   // no neighbour wrote here
+        pool.release(b);
+    }
+    CHECK_EQ(pool.stats().blocksInUse, 0u);
+}
+
 TEST(largeBlocksAreReusedNotRemapped) {
     SizeClassPool pool(opts());
     auto a = pool.acquire(1 << 20);

@@ -25,7 +25,7 @@
 namespace mem {
 
 struct SlabPoolOptions {
-    std::size_t blockBytes = 256;          // multiple of 64
+    std::size_t blockBytes = 256;          // multiple of 64, or 16, 32 or 48
     std::size_t slabBytes = 256u << 10;    // power of two, >= 16 * blockBytes
     unsigned shards = 16;
     std::size_t maxSlabs = 1024;           // registry capacity: a hard cap on slabs of this pool
@@ -45,7 +45,8 @@ public:
     SlabPool(const SlabPool&) = delete;
     SlabPool& operator=(const SlabPool&) = delete;
 
-    // Returns a block of blockBytes() bytes, 64-byte aligned, or nullptr when sealed/over quota/out of memory.
+    // Returns a block of blockBytes() bytes, 64-byte aligned (16-byte aligned for a block under 64 bytes), or nullptr
+    // when sealed/over quota/out of memory.
     void* tryAcquire() noexcept;
     // Returns false (and reports misuse) for a pointer this pool does not own, a pointer not at a block start, or
     // a block that is not currently allocated; the pointer is left alone in that case.

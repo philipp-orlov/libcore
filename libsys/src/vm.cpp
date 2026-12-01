@@ -122,6 +122,13 @@ VmRegion tryVmMapAligned(std::size_t bytes, std::size_t alignment) noexcept {
     const std::size_t want = roundUpToPage(bytes);
     if (want + alignment < want)
         return {};
+    // A mapping often lands aligned as it is: next to the one before it of the same size, or in a slot of the window
+    // below the ceiling. One call then, and nothing to trim.
+    if (const VmRegion plain = tryVmMap(want); plain.base) {
+        if ((reinterpret_cast<std::uintptr_t>(plain.base) & (alignment - 1)) == 0)
+            return plain;
+        ::munmap(plain.base, plain.bytes);
+    }
     VmRegion over = tryVmMap(want + alignment);
     if (!over.base)
         return {};

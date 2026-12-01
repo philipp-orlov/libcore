@@ -42,35 +42,25 @@ ClassTable ClassTable::pow2(std::size_t minBytes, std::size_t maxBytes) {
 ClassTable ClassTable::quarterSteps(std::size_t minBytes, std::size_t maxBytes) {
     ClassTable t;
     t.shape_ = Shape::Quarter;
-    // Classes are 2^k * (4 + j) / 4 for j in 0..3, k >= 8 (so every size is a multiple of 64).
-    std::size_t lo = std::max<std::size_t>(256, minBytes);
-    std::size_t k = 8;
-    while ((std::size_t{1} << (k + 1)) <= lo)
-        ++k;
-    // Find the first grid point >= lo.
-    std::size_t octave = std::size_t{1} << k, j = 0;
-    while (octave + j * (octave / 4) < lo) {
-        if (++j == 4) {
-            j = 0;
-            octave <<= 1;
-        }
-    }
-    t.base_ = octave + j * (octave / 4);
-    for (;;) {
-        const std::size_t s = octave + j * (octave / 4);
-        if (s >= maxBytes) {
-            if (t.count_ == kMaxClasses)
-                throw base::Error(base::Code::InvalidArgument, "ClassTable: too many classes");
-            t.sizes_[t.count_++] = s;
-            break;
-        }
+    // From 256 bytes the classes are 2^k * (4 + j) / 4 for j in 0..3 (so every size is a multiple of 64). Below that the
+    // quarter of a power of two is no multiple of 64: the classes are 64, 128 and 192, and under 64 bytes 16, 32 and 48.
+    const auto next = [](std::size_t s) {
+        if (s < 64)
+            return s + 16;
+        if (s < 256)
+            return s + 64;
+        return s + (std::size_t{1} << log2Floor(s)) / 4;
+    };
+    std::size_t s = 16;
+    while (s < minBytes)
+        s = next(s);
+    t.base_ = s;
+    for (;; s = next(s)) {
         if (t.count_ == kMaxClasses)
             throw base::Error(base::Code::InvalidArgument, "ClassTable: too many classes");
         t.sizes_[t.count_++] = s;
-        if (++j == 4) {
-            j = 0;
-            octave <<= 1;
-        }
+        if (s >= maxBytes)
+            break;
     }
     return t;
 }
@@ -81,8 +71,9 @@ ClassTable ClassTable::custom(const std::size_t* sizes, std::size_t count) {
     if (count == 0 || count > kMaxClasses)
         throw base::Error(base::Code::InvalidArgument, "ClassTable::custom: bad class count");
     for (std::size_t i = 0; i < count; ++i) {
-        if (sizes[i] == 0 || sizes[i] % 64 != 0 || (i > 0 && sizes[i] <= sizes[i - 1]))
-            throw base::Error(base::Code::InvalidArgument, "ClassTable::custom: sizes must ascend and be multiples of 64");
+        if (sizes[i] == 0 || sizes[i] % (sizes[i] < 64 ? 16 : 64) != 0 || (i > 0 && sizes[i] <= sizes[i - 1]))
+            throw base::Error(base::Code::InvalidArgument,
+                              "ClassTable::custom: sizes must ascend and be multiples of 64 (of 16 under 64 bytes)");
         t.sizes_[i] = sizes[i];
     }
     t.count_ = count;

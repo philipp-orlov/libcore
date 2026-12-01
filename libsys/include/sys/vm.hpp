@@ -33,8 +33,8 @@ VmRegion tryVmMap(std::size_t bytes) noexcept;
 // Mappings made before the call stay where they are. Meant to be called once, before the threads that map.
 void vmSetAddressCeiling(std::uint64_t ceiling) noexcept;
 
-// Like vmMap, with the start aligned to `alignment` (a power of two, a multiple of the page size). Over-maps and
-// trims, so no address space is wasted afterwards.
+// Like vmMap, with the start aligned to `alignment` (a power of two, a multiple of the page size). Takes a mapping
+// that is aligned as the OS placed it; otherwise over-maps and trims, so no address space is wasted afterwards.
 VmRegion vmMapAligned(std::size_t bytes, std::size_t alignment);
 VmRegion tryVmMapAligned(std::size_t bytes, std::size_t alignment) noexcept;
 

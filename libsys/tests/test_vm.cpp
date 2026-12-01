@@ -43,6 +43,28 @@ TEST(mapAlignedHonoursLargeAlignment) {
     }
 }
 
+TEST(mapAlignedManyOfOneSize) {
+    // Slabs: each aligned to its own size, apart from each other, writable to the last byte, and unmapped one by one.
+    const std::size_t bytes = std::size_t{256} << 10;
+    sys::VmRegion regions[32];
+    for (sys::VmRegion& r : regions) {
+        r = sys::tryVmMapAligned(bytes, bytes);
+        CHECK(r.base != nullptr);
+        CHECK_EQ(r.bytes, bytes);
+        CHECK_EQ(reinterpret_cast<std::uintptr_t>(r.base) % bytes, 0u);
+        std::memset(r.base, 0x5a, r.bytes);
+    }
+    for (std::size_t i = 0; i < 32; ++i)
+        for (std::size_t j = i + 1; j < 32; ++j)
+            CHECK(regions[i].base != regions[j].base);
+    for (std::size_t i = 0; i < 32; i += 2)
+        sys::vmUnmap(regions[i]);
+    for (std::size_t i = 1; i < 32; i += 2) {
+        CHECK_EQ(static_cast<unsigned char*>(regions[i].base)[bytes - 1], 0x5a);
+        sys::vmUnmap(regions[i]);
+    }
+}
+
 TEST(hugeRequestFailsCleanly) {
     CHECK(!sys::tryVmMap(~std::size_t{0} - 100).base);
     bool threw = false;
