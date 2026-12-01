@@ -67,6 +67,8 @@ private:
     int family_ = 4;
     std::unique_ptr<FdWatcher> watcher_;
     OnMessage onMessage_;
+    /// False once the socket is gone: a message handler may destroy the socket that is giving it datagrams.
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 }  // namespace net

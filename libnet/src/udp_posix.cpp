@@ -92,7 +92,11 @@ UdpSocket::UdpSocket(IoLoop& loop, int family, bool reuseAddress, bool ipv6Only)
     watcher_ = std::make_unique<FdWatcher>(loop_, fd_);
 }
 
-UdpSocket::~UdpSocket() { close(); }
+UdpSocket::~UdpSocket()
+{
+    *alive_ = false;
+    close();
+}
 
 void UdpSocket::close()
 {
@@ -168,10 +172,11 @@ void UdpSocket::start(OnMessage onMessage)
     onMessage_ = std::move(onMessage);
     if (!watcher_)
         return;
-    watcher_->start(FdWatcher::Readable, [this](std::uint32_t) {
+    watcher_->start(FdWatcher::Readable, [this, alive = alive_](std::uint32_t) {
         unsigned char buf[65536];
-        // A few datagrams each wake-up, so that one busy sender cannot hold the loop.
-        for (int i = 0; i < 64 && fd_ >= 0; ++i) {
+        // A few datagrams each wake-up, so that one busy sender cannot hold the loop. The handler may close or destroy
+        // the socket: `alive` is looked at before the socket is.
+        for (int i = 0; i < 64 && *alive && fd_ >= 0; ++i) {
             sockaddr_storage from{};
             socklen_t len = sizeof from;
             const ssize_t n = ::recvfrom(fd_, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &len);

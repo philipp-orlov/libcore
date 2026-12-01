@@ -3,6 +3,7 @@
 
 // net::UdpSocket: datagrams both ways between two sockets on one loop, a connected socket, addresses, options.
 #include <cerrno>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -69,3 +70,26 @@ TEST(optionsAndErrors)
 }
 
 int main() { return tst::runAll("udp"); }
+
+TEST(aHandlerMayDestroyItsSocket)
+{
+    // Two datagrams wait; the handler of the first one destroys the socket. The read loop of that wake-up ends there
+    // (it read the socket's descriptor again before: memory that was freed).
+    net::IoLoop loop;
+    auto a = std::make_unique<net::UdpSocket>(loop, 4);
+    net::UdpSocket b(loop, 4);
+    CHECK_EQ(a->bind("127.0.0.1", 0), 0);
+    std::string address;
+    std::uint16_t port = 0;
+    CHECK(a->localAddress(address, port));
+    int got = 0;
+    a->start([&](const unsigned char*, std::size_t, const std::string&, std::uint16_t, int) {
+        ++got;
+        a.reset();
+    });
+    CHECK_EQ(b.sendTo("one", 3, "127.0.0.1", port), 0);
+    CHECK_EQ(b.sendTo("two", 3, "127.0.0.1", port), 0);
+    loop.runWhile([&] { return got == 0; });
+    CHECK_EQ(got, 1);
+    CHECK(!a);
+}
