@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <vector>
 
+#include "hash/digests.hpp"
 #include "hash/hash.hpp"
 #include "hash/md5.hpp"
 #include "mini_test.hpp"
@@ -119,6 +121,113 @@ TEST(md5)
     CHECK(md5Hex(std::string(55, 'x'), 55) == "04364420e25c512fd958a70738aa8f72");
     CHECK(md5Hex(std::string(64, 'x'), 64) == "c1bb4f81d892b2d57947682aeb252456");
     CHECK(md5Hex(std::string(1000, 'x'), 1000) == "398533d48111e9f664b1f64cb10c4b63");
+}
+
+namespace {
+
+/// The digest of `text` fed in pieces of `piece` bytes, as hex; `size` bytes of output (0: the digest's own size).
+template <class D>
+std::string digestHex(D d, const std::string& text, std::size_t piece, std::size_t size = 0)
+{
+    for (std::size_t i = 0; i < text.size(); i += piece)
+        d.update(text.data() + i, std::min(piece, text.size() - i));
+    std::vector<std::uint8_t> out(size ? size : d.digestBytes());
+    if constexpr (std::is_same_v<D, hash::Keccak>)
+        d.finish(out.data(), out.size());
+    else
+        d.finish(out.data());
+    std::string hex;
+    for (std::uint8_t b : out) {
+        hex += "0123456789abcdef"[b >> 4];
+        hex += "0123456789abcdef"[b & 15];
+    }
+    return hex;
+}
+
+/// 300 bytes: byte i is (i * 31 + 7) & 255.
+std::string longText()
+{
+    std::string s(300, '\0');
+    for (std::size_t i = 0; i < s.size(); ++i)
+        s[i] = char((i * 31 + 7) & 255);
+    return s;
+}
+
+/// The digest of "", "abc" and longText() in pieces of each size equals `want` (Python's hashlib gave the values).
+template <class D>
+bool matches(const D& d, const char* const (&want)[3])
+{
+    const std::string inputs[3] = {"", "abc", longText()};
+    for (int i = 0; i < 3; ++i)
+        for (std::size_t piece : {1u, 7u, 64u, 300u})
+            if (digestHex(d, inputs[i], piece) != want[i])
+                return false;
+    return true;
+}
+
+}  // namespace
+
+TEST(sha1)
+{
+    CHECK(matches(hash::Sha1(), {"da39a3ee5e6b4b0d3255bfef95601890afd80709", "a9993e364706816aba3e25717850c26c9cd0d89d",
+                                 "92de59cf7739d2cf8c2598a6c55b469c29ff92b6"}));
+    // Many whole blocks in one update: the SHA instructions' loop.
+    CHECK(digestHex(hash::Sha1(), std::string(1000000, 'a'), 1000000) == "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+}
+
+TEST(sha2)
+{
+    CHECK(matches(hash::Sha256(28), {"d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f", "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7",
+                                     "b76cf724b96117a3d64c662cf39e450f644828eba5eb0c35c98faff3"}));
+    CHECK(matches(hash::Sha512(28), {"6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4", "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa",
+                                     "2ce3c15a3c1caf7fbe8755fd9ca2bffbf0be0e004823d28f8e175817"}));
+    CHECK(matches(hash::Sha512(32), {"c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a",
+                                     "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23",
+                                     "68432077ff51c74ba7a89da63eb55e2b1a0e70eed4fbadd3f89d3c71471da28d"}));
+    CHECK(matches(hash::Sha512(48), {"38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+                                     "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+                                     "b0831e12757eb5cb023427a6f279c515890204848fd86aa7e3a2fb73aa3131b3a5d6e98fcae9cfc83e1075380a8dec69"}));
+}
+
+TEST(sha3)
+{
+    CHECK(matches(hash::Keccak::sha3(28), {"6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7",
+                                           "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf",
+                                           "7b55228125dbcb77175f48d8431022c7d3ad3906fbed7f29bc303a3b"}));
+    CHECK(matches(hash::Keccak::sha3(32), {"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+                                           "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+                                           "8d57366bec794c029941c74012219bf5536d97caf6a71d0b262f203df96165a6"}));
+    CHECK(matches(hash::Keccak::sha3(48), {"0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
+                                           "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25",
+                                           "530cd8b6a36238ecba21c4ea6a0b31ad094af68e19cbf0b0b50febe768753b633bcd1e716615d23e8cadbe1bc35524eb"}));
+    CHECK(matches(hash::Keccak::sha3(64), {"a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f5"
+                                           "00199d95b6d3e301758586281dcd26",
+                                           "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e39340"
+                                           "57340b4cf408d5a56592f8274eec53f0",
+                                           "2a9a848b79960e78e2fdb11a4b8f1a222b094fb8fcb0a3f0732d6ce0de7056898d6dbbaaeb03731f7fd53b3dec4afd51"
+                                           "b445a1e2a290b520ab78ef5628858fa0"}));
+    CHECK(digestHex(hash::Keccak::shake(256), "a", 1, 8) == "867e2cb04f5a04dc");
+    // 200 bytes squeezed from SHAKE128: more than one block (168 bytes) of output.
+    CHECK(digestHex(hash::Keccak::shake(128), longText(), 13, 200) ==
+          "4ce3d6a19515198a14cebf5618ec3ea99410d7f48c8ef70406df0248699d5a9b5ccf25182c255013c2b0669e327206681276564d44e3e0a3c792d8a"
+          "b9dbc95c08733c53545f212094deca807cdb2896cefb57ff1af437f04603a0524e220beef0696ae592a7ccbbc379c3665ce6e98e9bf1a0c71d243a3c0"
+          "a1d8548430dc01b1e51eef619ce9ec4807b1df89906a3873ad1644bb8b9995efac9678a4f3a9aeb52f2b48effa7d77337cac708da70dbd54e0ffd653"
+          "66bceba7712206f5c050d49c88aba022fc14e29f");
+}
+
+TEST(blake2_ripemd160)
+{
+    CHECK(matches(hash::Blake2b(64), {"786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b9"
+                                      "03a685b1448b755d56f701afe9be2ce",
+                                      "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9"
+                                      "518d38aa8dbf1925ab92386edd4009923",
+                                      "833b2333ad776e94bf1615de4612f1442fd25d89922d44fa6eab0e3c35ce83aa955d91973d4d28087ad5fe7c2d33506"
+                                      "7a1d96ef6c858a5c68a79360e09f552f3"}));
+    CHECK(matches(hash::Blake2s(32), {"69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9",
+                                      "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+                                      "379394c8c8212e215b15a1228bb55514b078f88f205ffcbaea16c45ccacb81eb"}));
+    CHECK(matches(hash::Ripemd160(), {"9c1185a5c5e9fc54612808977ee8f548b2258d31", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc",
+                                      "3b02f75bfe86f2ca9c3e82e1a8a901ff49a45ff7"}));
 }
 
 int main() { return tst::runAll("hash"); }
