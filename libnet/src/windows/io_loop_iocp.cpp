@@ -38,15 +38,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "net/log.hpp"
+#include "sys/errno.hpp"
 
 namespace net {
 
@@ -67,6 +70,17 @@ constexpr ULONG kCompletionBatch = 64;
 constexpr std::chrono::milliseconds kAcceptRetryDelay{100};
 constexpr ULONG_PTR kIoKey =
     1;  // per-handler completion key; handler ptr carried via OVERLAPPED subtype instead
+// The key of the handles callers tie to the port themselves (IoLoop::associate): the OVERLAPPED is a Completion.
+constexpr ULONG_PTR kCompletionKey = 2;
+
+// What a completion's NTSTATUS says as a Win32 error code.
+DWORD win32ErrorOf(ULONG_PTR status)
+{
+    using Convert = ULONG(WINAPI*)(LONG);
+    static const auto convert =
+        reinterpret_cast<Convert>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
+    return convert ? convert(static_cast<LONG>(status)) : ERROR_GEN_FAILURE;
+}
 
 LPFN_ACCEPTEX g_AcceptEx = nullptr;
 LPFN_GETACCEPTEXSOCKADDRS g_GetAcceptExSockaddrs = nullptr;
@@ -242,6 +256,22 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
             if (!overlapped)
                 continue;  // the explicit wakeUp() packet: nothing to do besides looping around
 
+            if (entries[index].lpCompletionKey == kCompletionKey) {
+                auto* c = static_cast<Completion*>(overlapped);
+                // A posted completion carries its error in Internal itself (postCompletion); a real one an NTSTATUS.
+                const DWORD error = c->Internal == 0 ? 0
+                                    : c->InternalHigh == ~ULONG_PTR(0) ? static_cast<DWORD>(c->Offset)
+                                                                        : win32ErrorOf(c->Internal);
+                auto done = std::move(c->done);
+                c->done = nullptr;
+                try {
+                    if (done)
+                        done(entries[index].dwNumberOfBytesTransferred, error);
+                } catch (...) {
+                    NET_LOG_ERROR("I/O completion callback threw");
+                }
+                continue;
+            }
             auto* op = static_cast<IocpOp*>(overlapped);
             if (op->kind == OpKind::Wakeup)
                 continue;
@@ -251,8 +281,9 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
             const bool succeeded = overlapped->Internal == 0;
             auto* handler = reinterpret_cast<IocpHandler*>(entries[index].lpCompletionKey);
             try {
+                // Callers read IoResult::errorCode as an errno value, as the other backends give it.
                 handler->onComplete(op, entries[index].dwNumberOfBytesTransferred, succeeded,
-                                    succeeded ? 0 : static_cast<int>(overlapped->Internal));
+                                    succeeded ? 0 : sys::errnoOfWin32(win32ErrorOf(overlapped->Internal)));
             } catch (...) {
                 NET_LOG_ERROR("I/O completion callback threw");
             }
@@ -305,6 +336,20 @@ void IoLoop::postControl(std::function<void()> callback)
         throw std::runtime_error("reactor control queue is full or stopped");
 
     impl_->wakeUp();
+}
+
+bool IoLoop::associate(void* handle)
+{
+    return CreateIoCompletionPort(static_cast<HANDLE>(handle), impl_->iocp, kCompletionKey, 0) != nullptr;
+}
+
+void IoLoop::postCompletion(Completion* completion, unsigned long bytes, unsigned long error)
+{
+    // Marked as posted: Internal nonzero for a failure, InternalHigh all ones, and the Win32 error in Offset.
+    completion->Internal = error ? 1 : 0;
+    completion->InternalHigh = ~ULONG_PTR(0);
+    completion->Offset = error;
+    PostQueuedCompletionStatus(impl_->iocp, bytes, kCompletionKey, completion);
 }
 
 size_t IoLoop::failedTasks() const
@@ -366,6 +411,10 @@ struct TcpConnection::Impl : IocpHandler, std::enable_shared_from_this<TcpConnec
     unsigned char* callerReadBuffer = nullptr;
     std::shared_ptr<Impl> readSelf;   // held while a read is pending
     std::shared_ptr<Impl> writeSelf;  // held while a write is pending
+    // cancelRead withdrew the pending read: its completion, aborted (or not, when it got in first), is let go. A read
+    // asked for meanwhile waits for it, and starts then (`readAfterCancel`): the OVERLAPPED is the same.
+    bool readCancelled = false;
+    bool readAfterCancel = false;
 
     IocpOp writeOp{};
     WSABUF writeWsaBuf{};
@@ -410,7 +459,7 @@ struct TcpConnection::Impl : IocpHandler, std::enable_shared_from_this<TcpConnec
                 auto callback = std::move(readCallback);
                 readCallback = nullptr;
                 if (callback)
-                    callback(IoResult{0, false, err});
+                    callback(IoResult{0, false, sys::errnoOfWin32(err)});
             }
         }
     }
@@ -430,7 +479,7 @@ struct TcpConnection::Impl : IocpHandler, std::enable_shared_from_this<TcpConnec
                 auto callback = std::move(writeCallback);
                 writeCallback = nullptr;
                 if (callback)
-                    callback(IoResult{writeOffset, false, err});
+                    callback(IoResult{writeOffset, false, sys::errnoOfWin32(err)});
             }
         }
     }
@@ -441,6 +490,13 @@ struct TcpConnection::Impl : IocpHandler, std::enable_shared_from_this<TcpConnec
     {
         if (op->kind == OpKind::Read) {
             auto keepAlive = std::move(readSelf);  // dropped on return, after the callback
+            if (readCancelled) {
+                // The zero-byte read cancelRead withdrew: it moved no data, and nobody waits for it.
+                readCancelled = false;
+                if (std::exchange(readAfterCancel, false) && readCallback && !closed)
+                    submitRead();
+                return;
+            }
             if (!ok) {
                 closed = true;
                 auto callback = std::move(readCallback);
@@ -464,7 +520,7 @@ struct TcpConnection::Impl : IocpHandler, std::enable_shared_from_this<TcpConnec
                 closed = true;
                 auto callback = std::move(readCallback);
                 readCallback = nullptr;
-                callback(IoResult{0, false, err});
+                callback(IoResult{0, false, sys::errnoOfWin32(err)});
                 return;
             }
             auto callback = std::move(readCallback);
@@ -509,24 +565,34 @@ TcpConnection::~TcpConnection()
 void TcpConnection::asyncRead(unsigned char* buffer, size_t bufferCapacity, IoCallback callback)
 {
     if (impl_->closed) {
-        callback(IoResult{0, false, WSAECONNABORTED});
+        callback(IoResult{0, false, ECONNABORTED});
         return;
     }
     impl_->callerReadBuffer = buffer;
     impl_->pendingReadCap = bufferCapacity;
     impl_->readCallback = std::move(callback);
+    if (impl_->readCancelled) {
+        impl_->readAfterCancel = true;  // the withdrawn read still holds the OVERLAPPED
+        return;
+    }
     impl_->submitRead();
 }
 
 bool TcpConnection::cancelRead()
 {
-    return false;  // a read handed to the kernel completes
+    // The pending read is a zero-byte receive: withdrawing it loses no data. It completes (aborted) on a later round.
+    if (impl_->closed || !impl_->readCallback || !impl_->readSelf || impl_->readCancelled)
+        return false;
+    impl_->readCallback = nullptr;
+    impl_->readCancelled = true;
+    CancelIoEx(reinterpret_cast<HANDLE>(fd_), &impl_->readOp);
+    return true;
 }
 
 void TcpConnection::asyncWrite(const unsigned char* data, size_t length, IoCallback callback)
 {
     if (impl_->closed) {
-        callback(IoResult{0, false, WSAECONNABORTED});
+        callback(IoResult{0, false, ECONNABORTED});
         return;
     }
     if (length == 0) {
@@ -581,18 +647,22 @@ void TcpConnection::close()
     // A callback below may destroy this connection; the Impl is kept for the rest of the function.
     const std::shared_ptr<Impl> impl = impl_;
     impl->closed = true;
+    // Winsock closes a socket with a receive pending abortively (the peer reads a reset) unless its sending side was
+    // shut down first; a waiting zero-byte receive is the usual state here. (libuv does the same before it closes.)
+    if (impl->readSelf && fd_ != kInvalidSocket)
+        ::shutdown(fd_, SD_SEND);
     closeSocket(fd_);
     fd_ = kInvalidSocket;
 
     if (impl->readCallback) {
         auto callback = std::move(impl->readCallback);
         impl->readCallback = nullptr;
-        callback(IoResult{0, false, WSA_OPERATION_ABORTED});
+        callback(IoResult{0, false, ECANCELED});
     }
     if (impl->writeCallback) {
         auto callback = std::move(impl->writeCallback);
         impl->writeCallback = nullptr;
-        callback(IoResult{impl->writeOffset, false, WSA_OPERATION_ABORTED});
+        callback(IoResult{impl->writeOffset, false, ECANCELED});
     }
 }
 

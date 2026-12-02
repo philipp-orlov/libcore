@@ -5,7 +5,9 @@
 // their sender, on the loop thread. Broadcast, TTL, multicast membership and loopback. POSIX only for now.
 #pragma once
 
+#if !defined(_WIN32)
 #include <sys/socket.h>
+#endif
 
 #include <cstdint>
 #include <functional>
@@ -62,10 +64,18 @@ public:
 
 private:
     int membership(bool add, const std::string& group, const std::string& interfaceAddress);
+    /// Windows: start the receive that waits for the socket's address (bind, connect, the first send).
+    void resumeReceive();
     IoLoop& loop_;
     int fd_ = -1;
     int family_ = 4;
     std::unique_ptr<FdWatcher> watcher_;
+#if defined(_WIN32)
+    // Windows: an overlapped receive in place of the watcher (udp.cpp).
+    struct Receive;
+    std::shared_ptr<Receive> receive_;
+    bool receiving_ = false;
+#endif
     OnMessage onMessage_;
     /// False once the socket is gone: a message handler may destroy the socket that is giving it datagrams.
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);

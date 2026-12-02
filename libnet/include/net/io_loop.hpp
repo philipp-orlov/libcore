@@ -99,9 +99,31 @@ public:
     // Reserved lane that stays available when the normal task queue is full (stop, close, timers of a shutdown).
     void postControl(std::function<void()> callback);
 
+#if defined(_WIN32)
+    // Windows: what a caller uses where the epoll backend has FdWatcher. `handle` (opened for overlapped I/O: a pipe,
+    // a socket) is tied to the loop's port; each overlapped call on it is then given a Completion, whose `done` runs on
+    // the loop's thread when the call completes. False when the system refuses (the handle is not overlapped).
+    bool associate(void* handle);
+    // Thread-safe: `done` of `completion` runs on the loop's thread as if an operation had completed with `bytes` and
+    // `error`. For work done elsewhere (a wait on a process in the system's thread pool, a blocking read on a thread).
+    void postCompletion(struct Completion* completion, unsigned long bytes, unsigned long error);
+#endif
+
 private:
     std::unique_ptr<Impl> impl_;
 };
+
+#if defined(_WIN32)
+// One overlapped operation (see IoLoop::associate): the OVERLAPPED to issue the call with, and what runs when it
+// completes. `error` is a Win32 error code, 0 on success. `done` is taken out before it runs, so it may destroy the
+// Completion; the Completion must otherwise live until then.
+struct Completion : OVERLAPPED
+{
+    std::function<void(unsigned long bytes, unsigned long error)> done;
+    // Ready for the next call: the OVERLAPPED cleared (the offset too: set Offset after it for a file).
+    void reset() { *static_cast<OVERLAPPED*>(this) = OVERLAPPED{}; }
+};
+#endif
 
 // A connected, non-blocking TCP socket.
 class TcpConnection : public std::enable_shared_from_this<TcpConnection>
@@ -123,7 +145,7 @@ public:
     void asyncRead(unsigned char* buffer, size_t bufferCapacity, IoCallback callback);
     // Withdraws an asyncRead that has not completed: its callback will not run, and nothing is read for it. True
     // when one was withdrawn; false when none was pending, or on a backend whose reads cannot be withdrawn once
-    // started (io_uring, IOCP). For an owner that hands the connection to another reader (TLS after STARTTLS).
+    // started (io_uring). For an owner that hands the connection to another reader (TLS after STARTTLS).
     bool cancelRead();
 
     // Writes exactly `length` bytes from `data`; `data` must stay valid

@@ -6,7 +6,9 @@
 // caller's: a TcpConnection over it, as a rule.
 #pragma once
 
+#if !defined(_WIN32)
 #include <sys/socket.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
