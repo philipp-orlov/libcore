@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Child processes with a pipe for each of stdin, stdout and stderr, an environment and a working directory of their
-// own: what Node's child_process and Bun.spawn need. Errors are errno values (ENOENT: no such program). POSIX only.
+// own: what Node's child_process and Bun.spawn need. Errors are errno values (ENOENT: no such program). POSIX and
+// Windows (child_windows.cpp).
 //
 // spawnChild starts the child and hands back non-blocking parent ends of the pipes and, on Linux, a pidfd that
 // becomes readable when the child exits, for an event loop to watch. runChild runs a child to the end, feeding its
@@ -36,6 +37,7 @@ struct SpawnOptions
     Stdio stdio[3] = {Stdio::Inherit, Stdio::Inherit, Stdio::Inherit};
     int stdioFd[3] = {-1, -1, -1};
     bool detached = false;  ///< a new session (setsid): the child outlives a terminal's hangup of the parent
+    bool verbatimArguments = false;  ///< Windows: the arguments joined by spaces as they are, not quoted (cmd.exe /s /c)
     int uid = -1, gid = -1;
 };
 
@@ -70,6 +72,15 @@ struct RunResult
     bool timedOut = false;   ///< killed with `killSignal` after the timeout
     bool overflow = false;   ///< killed with `killSignal` when out or err passed `maxBuffer`
 };
+
+#if defined(_WIN32)
+/// The process handle of child `pid` until waitChild has seen it end (for a wait on it: RegisterWaitForSingleObject),
+/// else null. On Windows the parent's pipe ends are overlapped, and there is no pidFd.
+void* childHandle(int pid) noexcept;
+/// Ends child `pid` (signal 0: only asks whether it runs); waitChild then reports `signal` as what ended it. 0 or an
+/// errno value.
+int killChild(int pid, int signal) noexcept;
+#endif
 
 /// Run a child to the end: `input` to its stdin (when piped), its stdout and stderr gathered (when piped).
 /// `timeout` <= 0: none. `maxBuffer` 0: none.

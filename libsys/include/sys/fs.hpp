@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // File system calls that report an errno value instead of throwing: what a runtime that hands each error code to a
-// program (Node's `fs`, say) wants. Each returns 0 on success, else the errno value. POSIX only.
+// program (Node's `fs`, say) wants. Each returns 0 on success, else the errno value. POSIX, and Windows
+// (fs_windows.cpp: descriptors of the C runtime over Win32 handles, as libuv has them).
 #pragma once
 
 #include <cstddef>

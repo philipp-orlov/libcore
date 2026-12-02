@@ -1,6 +1,6 @@
 add_library(core_sys STATIC src/errno.cpp src/vm.cpp src/wait.cpp src/proc.cpp src/cpu.cpp src/file.cpp src/net.cpp src/service.cpp)
 if(WIN32)
-    target_sources(core_sys PRIVATE src/service_windows.cpp)
+    target_sources(core_sys PRIVATE src/service_windows.cpp src/fs_windows.cpp src/child_windows.cpp)
     target_link_libraries(core_sys PUBLIC advapi32)
 else()
     target_sources(core_sys PRIVATE src/service_posix.cpp)

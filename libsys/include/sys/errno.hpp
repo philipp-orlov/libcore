@@ -13,4 +13,10 @@ std::string errnoMessage(int e);
 // "<what>: <errnoMessage(e)>"
 std::string errnoMessage(const char* what, int e);
 
+#if defined(_WIN32)
+// The errno value of a Win32 or Winsock error code (GetLastError, WSAGetLastError), as libuv maps them; EIO for one
+// without a counterpart.
+int errnoOfWin32(unsigned long code) noexcept;
+#endif
+
 }  // namespace sys
