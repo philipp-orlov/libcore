@@ -5,7 +5,13 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+
+#include <filesystem>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -13,11 +19,39 @@
 #include <cstring>
 
 #include "sys/errno.hpp"
+#if !defined(_WIN32)
 #include "sys/process.hpp"
+#endif
 
 namespace tar {
 
 namespace {
+
+// The descriptors of the C runtime: POSIX's, or the Windows CRT's in binary mode with a UTF-8 path.
+#if defined(_WIN32)
+int openForRead(const std::string& path) {
+    return ::_wopen(std::filesystem::u8path(path).c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+}
+int openForWrite(const std::string& path, unsigned mode) {
+    return ::_wopen(std::filesystem::u8path(path).c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT,
+                    (mode & 0200) ? _S_IREAD | _S_IWRITE : _S_IREAD);
+}
+long long readSome(int fd, void* buffer, std::size_t size) {
+    return ::_read(fd, buffer, static_cast<unsigned>(std::min<std::size_t>(size, 1u << 30)));
+}
+long long writeSome(int fd, const void* data, std::size_t size) {
+    return ::_write(fd, data, static_cast<unsigned>(std::min<std::size_t>(size, 1u << 30)));
+}
+void closeFd(int fd) { ::_close(fd); }
+#else
+int openForRead(const std::string& path) { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC); }
+int openForWrite(const std::string& path, unsigned mode) {
+    return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+}
+long long readSome(int fd, void* buffer, std::size_t size) { return ::read(fd, buffer, size); }
+long long writeSome(int fd, const void* data, std::size_t size) { return ::write(fd, data, size); }
+void closeFd(int fd) { ::close(fd); }
+#endif
 
 constexpr std::size_t kBlock = 512;
 
@@ -166,16 +200,16 @@ void parsePax(const unsigned char* data, std::size_t n, std::uint64_t offset, co
 class FileSource final : public ByteSource {
 public:
     explicit FileSource(const std::string& path) : path_(path) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        fd_ = openForRead(path);
         if (fd_ < 0) {
             const int e = errno;
             throw base::Error(base::Code::NotFound, sys::errnoMessage(("tar: cannot open " + path).c_str(), e), static_cast<std::uint32_t>(e));
         }
     }
-    ~FileSource() override { if (fd_ >= 0) ::close(fd_); }
+    ~FileSource() override { if (fd_ >= 0) closeFd(fd_); }
     std::size_t read(void* buffer, std::size_t size) override {
         for (;;) {
-            const ssize_t n = ::read(fd_, buffer, size);
+            const long long n = readSome(fd_, buffer, size);
             if (n >= 0)
                 return static_cast<std::size_t>(n);
             if (errno == EINTR)
@@ -204,6 +238,7 @@ private:
     std::size_t pos_ = 0;
 };
 
+#if !defined(_WIN32)  // sys::Process is POSIX only
 class ProcessSource final : public ByteSource {
 public:
     explicit ProcessSource(std::vector<std::string> argv) : name_(argv.empty() ? std::string() : argv[0]) {
@@ -228,21 +263,22 @@ private:
     sys::Process process_;
     bool done_ = false;
 };
+#endif
 
 class FileSink final : public ByteSink {
 public:
     FileSink(const std::string& path, unsigned mode) {
-        fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+        fd_ = openForWrite(path, mode);
         if (fd_ < 0) {
             const int e = errno;
             throw base::Error(base::Code::Internal, sys::errnoMessage(("tar: cannot create " + path).c_str(), e), static_cast<std::uint32_t>(e));
         }
     }
-    ~FileSink() override { if (fd_ >= 0) ::close(fd_); }
+    ~FileSink() override { if (fd_ >= 0) closeFd(fd_); }
     void write(const void* data, std::size_t size) override {
         const char* p = static_cast<const char*>(data);
         while (size) {
-            const ssize_t n = ::write(fd_, p, size);
+            const long long n = writeSome(fd_, p, size);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 const int e = errno;
@@ -268,7 +304,14 @@ private:
 
 std::unique_ptr<ByteSource> openFileSource(const std::string& path) { return std::make_unique<FileSource>(path); }
 std::unique_ptr<ByteSource> makeMemorySource(base::Slice bytes) { return std::make_unique<MemorySource>(bytes); }
-std::unique_ptr<ByteSource> makeProcessSource(std::vector<std::string> argv) { return std::make_unique<ProcessSource>(std::move(argv)); }
+std::unique_ptr<ByteSource> makeProcessSource(std::vector<std::string> argv) {
+#if defined(_WIN32)
+    (void)argv;
+    throw base::Error(base::Code::Unimplemented, "tar: a process source is not supported on Windows");
+#else
+    return std::make_unique<ProcessSource>(std::move(argv));
+#endif
+}
 std::unique_ptr<ByteSink> openFileSink(const std::string& path, unsigned mode) { return std::make_unique<FileSink>(path, mode); }
 std::unique_ptr<ByteSink> makeStringSink(std::string* out) { return std::make_unique<StringSink>(out); }
 
