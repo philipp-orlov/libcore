@@ -27,7 +27,7 @@ Each component is self-contained and depends only on the components listed befor
 
 - Steady-state paths don't allocate from the process heap. Each component that claims this has a test that checks it.
 - Every component is tested under AddressSanitizer, UndefinedBehaviorSanitizer, and ThreadSanitizer.
-- Windows and macOS code paths that haven't been built and run are marked as such in the migration plan. Don't rely on them yet. What tunnel uses on Windows has been built and run there: base, sys (not `Process` and `SharedMemory`, which are POSIX only), mem, sched, log, json, cfg, schema and net's IOCP loop. libhw, libdev and libtar have not been ported.
+- Windows and macOS code paths that haven't been built and run are marked as such in the migration plan. Don't rely on them yet. What tunnel uses on Windows has been built and run there: base, sys (not `Process` and `SharedMemory`, which are POSIX only), mem, sched, log, json, cfg, schema and net's IOCP loop. pechka's Windows port (2026-12-01) added and ran sys's files (`sys::fs`) and child processes (`sys/child.hpp`), net's connect and UDP, hash, zip and tar (not tar's process source). libhw and libdev have not been ported.
 - No component depends on a logger. They report through hooks such as `hw::setWarnHook` and `net::setLogHook`.
 
 ## Building
