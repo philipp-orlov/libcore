@@ -43,8 +43,8 @@ void vmUnmap(VmRegion region) noexcept;
 void vmUnmap(void* base, std::size_t bytes) noexcept;
 
 // Gives the whole pages inside [p, p+bytes) back to the OS; the address range stays valid and reads as zero
-// afterwards (Linux) or as unspecified old/zero bytes (Windows MEM_RESET, macOS). Partial pages at either end are
-// left alone, so neighbours that share them are never clobbered.
+// afterwards (Linux; Windows, where the pages are decommitted and committed again) or as unspecified old/zero bytes
+// (macOS). Partial pages at either end are left alone, so neighbours that share them are never clobbered.
 void vmDiscard(void* p, std::size_t bytes) noexcept;
 
 // Reserve address space with no access, commit later. vmReserve throws like vmMap.

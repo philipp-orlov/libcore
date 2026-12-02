@@ -293,11 +293,15 @@ void vmDiscard(void* p, std::size_t bytes) noexcept {
     const std::uintptr_t first = (at + sp - 1) & ~(sp - 1);
     const std::uintptr_t last = (at + bytes) & ~(sp - 1);
     if (last <= first) return;
-    // DiscardVirtualMemory takes the pages out of the working set at once. MEM_RESET only marks them as not worth
-    // saving: they stay resident until the system is short of memory, so a process that gave back a burst would keep
-    // showing it. It is the fallback, for a range the first call refuses.
-    if (::DiscardVirtualMemory(reinterpret_cast<void*>(first), last - first) != ERROR_SUCCESS)
-        (void)::VirtualAlloc(reinterpret_cast<void*>(first), last - first, MEM_RESET, PAGE_READWRITE);
+    // Decommitted and committed again: the memory goes back at once, and the pages read as zero afterwards, as on
+    // Linux (callers count on that: a heap that takes a discarded range again expects it clean). Only a range of a
+    // VirtualAlloc mapping can be decommitted; for another, DiscardVirtualMemory (undefined bytes, resident no more),
+    // else MEM_RESET (undefined bytes, resident until the system is short of memory).
+    void* const start = reinterpret_cast<void*>(first);
+    if (::VirtualFree(start, last - first, MEM_DECOMMIT) && ::VirtualAlloc(start, last - first, MEM_COMMIT, PAGE_READWRITE))
+        return;
+    if (::DiscardVirtualMemory(start, last - first) != ERROR_SUCCESS)
+        (void)::VirtualAlloc(start, last - first, MEM_RESET, PAGE_READWRITE);
 }
 VmRegion vmReserve(std::size_t bytes) {
     const std::size_t rounded = roundUpToPage(bytes);
