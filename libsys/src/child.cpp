@@ -18,6 +18,10 @@
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
+#if defined(__APPLE__)
+#include <spawn.h>
+#include <sys/event.h>
+#endif
 
 extern char** environ;
 
@@ -61,6 +65,73 @@ bool isExecutable(const std::string& p)
     (void)r;
     ::_exit(127);
 }
+
+#if defined(__APPLE__)
+/// Start the child with posix_spawn: the same descriptors, signals, session and directory as the fork path gives.
+int spawnDirect(const SpawnOptions& options, const char* program, char* const* argv, char* const* envp,
+                const int pipes[3][2], int devNull, pid_t& pid) noexcept
+{
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (int e = ::posix_spawn_file_actions_init(&actions))
+        return e;
+    if (int e = ::posix_spawnattr_init(&attr)) {
+        ::posix_spawn_file_actions_destroy(&actions);
+        return e;
+    }
+    int target[3];
+    int moved[3] = {-1, -1, -1};
+    int error = 0;
+    for (int i = 0; i < 3; ++i) {
+        switch (options.stdio[i]) {
+            case SpawnOptions::Stdio::Inherit: target[i] = i; break;
+            case SpawnOptions::Stdio::Pipe: target[i] = i == 0 ? pipes[i][0] : pipes[i][1]; break;
+            case SpawnOptions::Stdio::Ignore: target[i] = devNull; break;
+            case SpawnOptions::Stdio::Fd: target[i] = options.stdioFd[i]; break;
+        }
+    }
+    // A source that is itself 0..2 would be overwritten by an earlier dup2: move such sources up first.
+    for (int i = 0; i < 3 && !error; ++i) {
+        if (target[i] >= 0 && target[i] < 3 && target[i] != i) {
+            moved[i] = ::fcntl(target[i], F_DUPFD_CLOEXEC, 3);
+            if (moved[i] < 0)
+                error = errno;
+            target[i] = moved[i];
+        }
+    }
+    for (int i = 0; i < 3 && !error; ++i) {
+        if (target[i] == i)
+            error = ::posix_spawn_file_actions_addinherit_np(&actions, i);
+        else if (target[i] >= 0)
+            error = ::posix_spawn_file_actions_adddup2(&actions, target[i], i);
+    }
+    // (The name without _np is in macOS 26 and later only.)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (!error && !options.cwd.empty())
+        error = ::posix_spawn_file_actions_addchdir_np(&actions, options.cwd.c_str());
+#pragma clang diagnostic pop
+    if (!error) {
+        // Signals the parent ignored, handled or blocked are back to their defaults.
+        sigset_t all, none;
+        sigfillset(&all);
+        sigdelset(&all, SIGKILL);
+        sigdelset(&all, SIGSTOP);
+        sigemptyset(&none);
+        ::posix_spawnattr_setsigdefault(&attr, &all);
+        ::posix_spawnattr_setsigmask(&attr, &none);
+        ::posix_spawnattr_setflags(&attr, short(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
+                                                (options.detached ? POSIX_SPAWN_SETSID : 0)));
+        error = ::posix_spawn(&pid, program, &actions, &attr, argv, envp);
+    }
+    for (int fd : moved)
+        if (fd >= 0)
+            ::close(fd);
+    ::posix_spawnattr_destroy(&attr);
+    ::posix_spawn_file_actions_destroy(&actions);
+    return error;
+}
+#endif
 
 }  // namespace
 
@@ -183,6 +254,18 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
     const pid_t pid = ::vfork();
     if (pid != 0)
         ::pthread_sigmask(SIG_SETMASK, &savedMask, nullptr);
+#elif defined(__APPLE__)
+    // posix_spawn where it can do the work: macOS starts a process faster with it than with fork and exec. It cannot
+    // set the user or the group.
+    const bool viaSpawn = options.uid < 0 && options.gid < 0;
+    pid_t spawned = -1;
+    if (viaSpawn) {
+        if (int e = spawnDirect(options, program.c_str(), argv.data(), envp.data(), pipes, devNull, spawned)) {
+            cleanup();
+            return e;
+        }
+    }
+    const pid_t pid = viaSpawn ? spawned : ::fork();
 #else
     const pid_t pid = ::fork();
 #endif
@@ -280,6 +363,20 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
     out.pidFd = int(::syscall(SYS_pidfd_open, pid, 0));
     if (out.pidFd >= 0)
         ::fcntl(out.pidFd, F_SETFD, FD_CLOEXEC);
+#elif defined(__APPLE__)
+    // The pidfd of macOS: a queue that holds the child's exit. It reads as ready when the child has exited. The
+    // system refuses the filter when the child has exited already: then there is no descriptor.
+    out.pidFd = ::kqueue();
+    if (out.pidFd >= 0) {
+        struct kevent ev;
+        EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+        if (::kevent(out.pidFd, &ev, 1, nullptr, 0, nullptr) != 0) {
+            ::close(out.pidFd);
+            out.pidFd = -1;
+        } else {
+            ::fcntl(out.pidFd, F_SETFD, FD_CLOEXEC);
+        }
+    }
 #endif
     return 0;
 }

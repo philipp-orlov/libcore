@@ -128,6 +128,8 @@ void ThreadPool::workerLoop(unsigned index) {
         name.resize(std::min<std::size_t>(name.size(), 15));
         pthread_setname_np(pthread_self(), name.c_str());
     }
+#elif defined(__APPLE__)
+    pthread_setname_np((options_.namePrefix + "-" + std::to_string(index)).c_str());
 #endif
     if (!options_.cpus.empty())
         sys::pinThisThread(options_.cpus[index % options_.cpus.size()]);

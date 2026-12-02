@@ -231,7 +231,9 @@ private:
         }
         slot.active = false;
         free_.push_back(index);
-        return std::move(slot.callback);
+        Callback retired = std::move(slot.callback);
+        slot.callback = nullptr;  // (a std::function of libc++ can keep its target after a move)
+        return retired;
     }
 
     mutable std::mutex mutex_;

@@ -3,6 +3,8 @@ option(CORE_NET_IO_URING "Use the io_uring loop instead of epoll (needs liburing
 set(_net_sources src/log.cpp)
 if(WIN32)
     list(APPEND _net_sources src/windows/io_loop_iocp.cpp)
+elseif(APPLE)
+    list(APPEND _net_sources src/darwin/io_loop_kqueue.cpp)
 elseif(CORE_NET_IO_URING)
     list(APPEND _net_sources src/linux/io_loop_uring.cpp)
 else()

@@ -39,6 +39,7 @@ struct TcpConnect::State
             ::close(fd);
         fd = -1;
         Done d = std::move(done);
+        done = nullptr;  // (a std::function of libc++ can keep its target after a move)
         if (d)
             d(out, error);
     }
@@ -81,11 +82,20 @@ void TcpConnect::start(const sockaddr_storage& address, socklen_t length, std::c
                 st->finish(error);
         });
     };
+#if defined(__APPLE__)
+    // (macOS has no SOCK_NONBLOCK and no SOCK_CLOEXEC.)
+    s->fd = ::socket(address.ss_family, SOCK_STREAM, 0);
+#else
     s->fd = ::socket(address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#endif
     if (s->fd < 0) {
         later(errno);
         return;
     }
+#if defined(__APPLE__)
+    sys::setNonBlocking(s->fd);
+    ::fcntl(s->fd, F_SETFD, FD_CLOEXEC);
+#endif
     int one = 1;
     ::setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (::connect(s->fd, reinterpret_cast<const sockaddr*>(&address), length) == 0) {

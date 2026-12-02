@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 

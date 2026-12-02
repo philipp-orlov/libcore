@@ -101,10 +101,12 @@ private:
                 for (size_t index = 0; index < taken; ++index) {
                     if (control) {
                         batch[index] = std::move(controls_[controlHead_]);
+                        controls_[controlHead_] = nullptr;  // (a std::function of libc++ can keep its target after a move)
                         controlHead_ = (controlHead_ + 1) % controls_.size();
                         --controlCount_;
                     } else {
                         batch[index] = std::move(tasks_[head_]);
+                        tasks_[head_] = nullptr;
                         head_ = (head_ + 1) % tasks_.size();
                         --count_;
                     }

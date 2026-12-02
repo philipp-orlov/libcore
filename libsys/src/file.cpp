@@ -480,7 +480,11 @@ void syncFile(FileHandle fd, bool metadata)
     observeIo(IoEvent::Sync);
     int rc;
     do
+#if defined(__APPLE__)
+        (void)metadata, rc = ::fsync(fd);  // macOS has no fdatasync
+#else
         rc = metadata ? ::fsync(fd) : ::fdatasync(fd);
+#endif
     while (rc != 0 && errno == EINTR);
     if (rc != 0)
         fail(Fault::IoError, "fsync");

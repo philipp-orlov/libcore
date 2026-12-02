@@ -123,9 +123,18 @@ UdpSocket::UdpSocket(IoLoop& loop, int family, bool reuseAddress, bool ipv6Only)
     ::WSAIoctl(s, SIO_UDP_CONNRESET, &no, sizeof no, nullptr, 0, &bytes, nullptr, nullptr);
     loop_.associate(reinterpret_cast<HANDLE>(s));
 #else
+#if defined(__APPLE__)
+    // (macOS has no SOCK_NONBLOCK and no SOCK_CLOEXEC.)
+    fd_ = ::socket(family_ == 6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    if (fd_ < 0)
+        return;
+    sys::setNonBlocking(fd_);
+    ::fcntl(fd_, F_SETFD, FD_CLOEXEC);
+#else
     fd_ = ::socket(family_ == 6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd_ < 0)
         return;
+#endif
 #endif
     const int one = 1;
     if (reuseAddress) {
@@ -200,7 +209,14 @@ int UdpSocket::disconnect()
 #else
     sockaddr none{};
     none.sa_family = AF_UNSPEC;
+#if defined(__APPLE__)
+    // macOS ends the association and then answers EAFNOSUPPORT.
+    if (::connect(fd_, &none, sizeof none) != 0 && errno != EAFNOSUPPORT)
+        return errno;
+    return 0;
+#else
     return result(::connect(fd_, &none, sizeof none));
+#endif
 #endif
 }
 
@@ -390,7 +406,11 @@ int UdpSocket::membership(bool add, const std::string& group, const std::string&
         ipv6_mreq m{};
         if (inet_pton(AF_INET6, group.c_str(), &m.ipv6mr_multiaddr) != 1)
             return EINVAL;
+#if defined(__APPLE__)  // the names of RFC 3493; macOS has only these
+        return result(setOption(fd_, IPPROTO_IPV6, add ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, &m, sizeof m));
+#else
         return result(setOption(fd_, IPPROTO_IPV6, add ? IPV6_ADD_MEMBERSHIP : IPV6_DROP_MEMBERSHIP, &m, sizeof m));
+#endif
     }
     ip_mreq m{};
     if (inet_pton(AF_INET, group.c_str(), &m.imr_multiaddr) != 1)

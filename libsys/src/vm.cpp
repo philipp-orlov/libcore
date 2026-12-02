@@ -166,6 +166,12 @@ void vmDiscard(void* p, std::size_t bytes) noexcept {
     const std::uintptr_t last = (at + bytes) & ~(sp - 1);
     if (last <= first)
         return;
+#if defined(__APPLE__)
+    // MADV_DONTNEED of macOS keeps the pages. MADV_FREE_REUSABLE gives them back and takes them out of the process's
+    // footprint at once; it holds for private anonymous memory only, so the other kinds get MADV_DONTNEED.
+    if (::madvise(reinterpret_cast<void*>(first), last - first, MADV_FREE_REUSABLE) == 0)
+        return;
+#endif
     (void)::madvise(reinterpret_cast<void*>(first), last - first, MADV_DONTNEED);
 }
 

@@ -20,7 +20,17 @@
 namespace fs = std::filesystem;
 
 // The test binary is linked with --wrap=fsync: while g_failDirectorySync is set, an fsync of a directory fails.
+// The linker of macOS has no --wrap: there the program's own fsync stands in front of the system's.
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#define __wrap_fsync fsync
+static int __real_fsync(int fd) {
+    static const auto real = reinterpret_cast<int (*)(int)>(::dlsym(RTLD_NEXT, "fsync"));
+    return real(fd);
+}
+#else
 extern "C" int __real_fsync(int fd);
+#endif
 static bool g_failDirectorySync = false;
 extern "C" int __wrap_fsync(int fd) {
     struct stat st;

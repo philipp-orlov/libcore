@@ -11,6 +11,7 @@
 #include "base/status.hpp"
 #include "mini_test.hpp"
 #include "sys/shm.hpp"
+#include "sys/vm.hpp"
 #include "sys/wait.hpp"
 
 TEST(createdMemoryIsZeroSealedAndSharedWithAChild) {
@@ -23,7 +24,7 @@ TEST(createdMemoryIsZeroSealedAndSharedWithAChild) {
     // Another view of the same file sees our writes (what adopt() hands to a peer process).
     sys::Fd dup(::dup(m.fd()));
     sys::SharedMemory peer = sys::SharedMemory::adopt(std::move(dup));
-    CHECK_EQ(peer.size(), 8192u);
+    CHECK_EQ(peer.size(), sys::roundUpToPage(8192));   // (macOS keeps the size in whole pages)
     std::memcpy(m.data(), "hello", 6);
     CHECK_EQ(std::memcmp(peer.data(), "hello", 6), 0);
 
@@ -48,8 +49,15 @@ TEST(adoptRefusesWhatIsNotSafeToMap) {
         try { body(); } catch (const base::Error& e) { return e.code(); }
         return base::Code::Ok;
     };
+#if defined(__APPLE__)
+    // A file, which can be resized.
+    char path[] = "/tmp/sys-shm-test-XXXXXX";
+    sys::Fd plain(::mkstemp(path));
+    ::unlink(path);
+#else
     // An ordinary unsealed memfd.
     sys::Fd plain(::memfd_create("plain", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+#endif
     CHECK_EQ(::ftruncate(plain.get(), 4096), 0);
     CHECK(code([&] { sys::SharedMemory::adopt(std::move(plain)); }) == base::Code::FailedPrecondition);
     // No descriptor.

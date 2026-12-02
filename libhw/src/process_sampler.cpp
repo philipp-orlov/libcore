@@ -12,6 +12,11 @@
 
 #include "hw/procfs.hpp"
 
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <mach/mach_time.h>
+#endif
+
 namespace hw {
 namespace {
 
@@ -87,6 +92,62 @@ void ProcessSampler::sample(size_t topN, std::vector<ProcessSample>& out)
 
     char path[40];
     char buffer[2048];
+    // One process of this reading: its ticks go into the table, and it is a candidate with its rate.
+    const auto note = [&](int pid, std::uint64_t ticks, const char* name, std::size_t nameLen) {
+        // Remember this reading (grow the table, rarely, when it is more than half full).
+        if ((currentCount_ + 1) * 2 > current_.size()) {
+            std::vector<Entry> bigger(current_.size() * 2);
+            for (const Entry& e : current_)
+                if (e.pid) {
+                    std::size_t i = slotOf(e.pid, bigger.size() - 1);
+                    while (bigger[i].pid) i = (i + 1) & (bigger.size() - 1);
+                    bigger[i] = e;
+                }
+            current_.swap(bigger);
+        }
+        const std::size_t mask = current_.size() - 1;
+        std::size_t i = slotOf(pid, mask);
+        while (current_[i].pid) i = (i + 1) & mask;
+        current_[i] = {pid, ticks};
+        ++currentCount_;
+
+        double cpu = 0.0;
+        if (havePrevious_ && !previous_.empty()) {
+            const std::size_t pmask = previous_.size() - 1;
+            for (std::size_t j = slotOf(pid, pmask); previous_[j].pid; j = (j + 1) & pmask)
+                if (previous_[j].pid == pid) {
+                    cpu = cpuPercentFromTicks(previous_[j].ticks, ticks, elapsedSeconds, ticksPerSecond);
+                    break;
+                }
+        }
+        Candidate c;
+        c.pid = pid;
+        c.cpuPercent = cpu;
+        const size_t kept = std::min<size_t>(nameLen, sizeof c.name - 1);
+        std::memcpy(c.name, name, kept);
+        c.name[kept] = '\0';
+        candidates_.push_back(c);
+    };
+#if defined(__APPLE__)
+    // macOS has no /proc: libproc lists the processes and gives the times of those that this user may read.
+    static const mach_timebase_info_data_t timebase = [] {
+        mach_timebase_info_data_t info;
+        mach_timebase_info(&info);
+        return info;
+    }();
+    (void)path;
+    int pids[4096];
+    const int count = proc_listallpids(pids, sizeof pids);
+    for (int k = 0; k < count; ++k) {
+        rusage_info_v2 usage;
+        if (pids[k] <= 0 || proc_pid_rusage(pids[k], RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t*>(&usage)) != 0)
+            continue;
+        const std::uint64_t ns = (usage.ri_user_time + usage.ri_system_time) * timebase.numer / timebase.denom;
+        const int nameLen = proc_name(pids[k], buffer, sizeof buffer);
+        note(pids[k], ns * static_cast<std::uint64_t>(ticksPerSecond) / 1000000000u, buffer,
+             nameLen > 0 ? static_cast<std::size_t>(nameLen) : 0);
+    }
+#else
     DIR* dir = ::opendir("/proc");
     if (dir) {
         while (const dirent* entry = ::readdir(dir)) {
@@ -121,44 +182,11 @@ void ProcessSampler::sample(size_t topN, std::vector<ProcessSample>& out)
             }
             if (!complete)
                 continue;
-            const std::uint64_t ticks = utime + stime;
-
-            // Remember this reading (grow the table, rarely, when it is more than half full).
-            if ((currentCount_ + 1) * 2 > current_.size()) {
-                std::vector<Entry> bigger(current_.size() * 2);
-                for (const Entry& e : current_)
-                    if (e.pid) {
-                        std::size_t i = slotOf(e.pid, bigger.size() - 1);
-                        while (bigger[i].pid) i = (i + 1) & (bigger.size() - 1);
-                        bigger[i] = e;
-                    }
-                current_.swap(bigger);
-            }
-            const std::size_t mask = current_.size() - 1;
-            std::size_t i = slotOf(pid, mask);
-            while (current_[i].pid) i = (i + 1) & mask;
-            current_[i] = {pid, ticks};
-            ++currentCount_;
-
-            double cpu = 0.0;
-            if (havePrevious_ && !previous_.empty()) {
-                const std::size_t pmask = previous_.size() - 1;
-                for (std::size_t j = slotOf(pid, pmask); previous_[j].pid; j = (j + 1) & pmask)
-                    if (previous_[j].pid == pid) {
-                        cpu = cpuPercentFromTicks(previous_[j].ticks, ticks, elapsedSeconds, ticksPerSecond);
-                        break;
-                    }
-            }
-            Candidate c;
-            c.pid = pid;
-            c.cpuPercent = cpu;
-            const size_t nameLen = std::min<size_t>(close - open - 1, sizeof c.name - 1);
-            std::memcpy(c.name, content.data() + open + 1, nameLen);
-            c.name[nameLen] = '\0';
-            candidates_.push_back(c);
+            note(pid, utime + stime, content.data() + open + 1, close - open - 1);
         }
         ::closedir(dir);
     }
+#endif
 
     previous_.swap(current_);
     previousCount_ = currentCount_;
@@ -175,9 +203,16 @@ void ProcessSampler::sample(size_t topN, std::vector<ProcessSample>& out)
         p.name.assign(candidates_[k].name);
         p.cpuPercent = candidates_[k].cpuPercent;
         // Resident size is read only for the processes that are reported.
+#if defined(__APPLE__)
+        rusage_info_v2 usage;
+        p.memoryMb = proc_pid_rusage(p.pid, RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t*>(&usage)) == 0
+                         ? static_cast<double>(usage.ri_resident_size) / (1024.0 * 1024.0)
+                         : 0.0;
+#else
         std::snprintf(path, sizeof path, "/proc/%d/status", p.pid);
         const long n = readTextFile(path, buffer, sizeof buffer);
         p.memoryMb = n > 0 ? parseVmRssKb(std::string_view(buffer, static_cast<size_t>(n))) / 1024.0 : 0.0;
+#endif
     }
 }
 

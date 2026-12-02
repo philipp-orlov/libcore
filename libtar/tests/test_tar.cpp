@@ -124,7 +124,11 @@ TEST(writerOutputIsReadableByTarAndByUs) {
     CHECK(listing.find(unsplittable + "\n") != std::string::npos);
     CHECK_EQ(run({"tar", "-xOf", path, "a.txt"}), std::string("hello"));
     CHECK_EQ(run({"tar", "-xOf", path, "dir/b.bin"}), std::string(1000, 'x'));
+#if defined(__APPLE__)
+    CHECK(run({"tar", "-tvf", path}).find(" core   core ") != std::string::npos);   // owner and group names (bsdtar)
+#else
     CHECK(run({"tar", "-tvf", path}).find(" core/core ") != std::string::npos);   // owner and group names
+#endif
 
     tar::Reader r(tar::openFileSource(path));
     const auto items = readAll(r);
@@ -154,7 +158,13 @@ TEST(readsArchivesMadeByTarInEveryFormat) {
         if (plain)
             run({"tar", "--format=ustar", "-C", dir, "-cf", archive, "one.txt", "two.bin"});
         else
+#if defined(__APPLE__)
+            // The tar of macOS (bsdtar) names the GNU format gnutar. It has no oldgnu.
+            run({"tar", std::string("--format=") + (std::string(format) == "gnu" ? "gnutar" : format), "-C", dir, "-cf", archive,
+                 "one.txt", "two.bin", longBase});
+#else
             run({"tar", std::string("--format=") + format, "-C", dir, "-cf", archive, "one.txt", "two.bin", longBase});
+#endif
         const std::string bytes = slurp(archive);
         if (bytes.empty()) { std::fprintf(stderr, "  (tar --format=%s unavailable)\n", format); continue; }
         tar::Reader r(tar::openFileSource(archive));
@@ -360,4 +370,9 @@ TEST(writerRejectsMisuse) {
     CHECK(threw);
 }
 
-int main() { return tst::runAll("tar"); }
+int main() {
+#if defined(__APPLE__)
+    ::setenv("COPYFILE_DISABLE", "1", 1);   // or the tar of macOS adds a ._ entry for each file with extended attributes
+#endif
+    return tst::runAll("tar");
+}

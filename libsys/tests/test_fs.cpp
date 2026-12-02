@@ -19,6 +19,7 @@ std::string scratch()
 {
     std::string dir;
     sys::fs::makeTempDirectory("/tmp/sys_fs_", dir);
+    sys::fs::realPath(dir.c_str(), dir);   // (/tmp is a link on macOS)
     return dir;
 }
 

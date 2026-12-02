@@ -85,7 +85,9 @@ TEST(discardReturnsPagesToTheOs) {
     sys::vmDiscard(r.base, r.bytes);
     const std::size_t after = sys::residentBytes();
     CHECK(before >= after + (pages - 64) * page);
-    CHECK_EQ(static_cast<unsigned char*>(r.base)[page * 17], 0);  // reads as zero again
+#if !defined(__APPLE__)
+    CHECK_EQ(static_cast<unsigned char*>(r.base)[page * 17], 0);  // reads as zero again (macOS: old or zero bytes)
+#endif
     sys::vmUnmap(r);
 }
 
@@ -110,8 +112,13 @@ TEST(discardNeverTouchesPartialPages) {
     sys::vmDiscard(b + 100, 4 * page - 200);
     CHECK_EQ(b[0], 7);
     CHECK_EQ(b[page - 1], 7);       // page 0 untouched
+#if defined(__APPLE__)
+    CHECK(b[page] == 0 || b[page] == 7);                   // macOS: old or zero bytes
+    CHECK(b[3 * page - 1] == 0 || b[3 * page - 1] == 7);
+#else
     CHECK_EQ(b[page], 0);           // page 1 discarded
     CHECK_EQ(b[3 * page - 1], 0);   // page 2 discarded
+#endif
     CHECK_EQ(b[3 * page], 7);       // page 3 untouched
     sys::vmDiscard(b, 10);          // sub-page range: nothing happens
     CHECK_EQ(b[0], 7);

@@ -47,10 +47,10 @@ TEST(environmentAndDirectory)
 {
     sys::SpawnOptions o = shell("echo $FOO:$(pwd)");
     o.env = {"FOO=bar"};
-    o.cwd = "/tmp";
+    o.cwd = "/usr";   // (not /tmp: that is a link on macOS)
     sys::RunResult r;
     CHECK_EQ(sys::runChild(o, {}, std::chrono::milliseconds(0), 0, SIGTERM, r), 0);
-    CHECK_EQ(r.out, std::string("bar:/tmp\n"));
+    CHECK_EQ(r.out, std::string("bar:/usr\n"));
     o.inheritEnv = false;
     o.env = {"PATH=/usr/bin:/bin"};
     o.argv = {"sh", "-c", "echo [$HOME]"};

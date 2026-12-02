@@ -3,8 +3,9 @@
 
 // Anonymous shared memory that can be handed to another process and can never be resized under its mapping.
 // Linux: a memfd sealed against shrinking and growing (a peer that shrank the file would make the reader die with
-// SIGBUS). The descriptor stays open so it can be passed with SCM_RIGHTS. macOS/Windows: not implemented yet
-// (POSIX shm with an immediate unlink / a named file mapping); the functions throw Unimplemented there.
+// SIGBUS). The descriptor stays open so it can be passed with SCM_RIGHTS. macOS: POSIX shared memory with its name
+// removed at once; the system lets its size be set one time only, and adopt() sees the size as whole pages. Windows:
+// not implemented yet (a named file mapping); the functions throw Unimplemented there.
 // Failures throw base::Error with errno in detail().
 #pragma once
 

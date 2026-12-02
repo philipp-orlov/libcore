@@ -8,7 +8,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 
 #include "base/status.hpp"
 #include "sys/errno.hpp"
@@ -76,6 +78,46 @@ SharedMemory SharedMemory::adopt(Fd fd, std::size_t maxBytes) {
     struct stat st {};
     if (::fstat(fd.get(), &st) != 0 || st.st_size <= 0)
         fail(base::Code::InvalidArgument, "shared memory has no size", 0);
+    const std::size_t bytes = static_cast<std::size_t>(st.st_size);
+    if (bytes > maxBytes)
+        fail(base::Code::OutOfRange, "shared memory is larger than allowed", 0);
+    return map(std::move(fd), bytes);
+}
+
+#elif defined(__APPLE__)
+
+// POSIX shared memory with its name removed at once. macOS lets the size of such an object be set one time only, so
+// nobody can resize it under a mapping. Its size reads back as whole pages.
+SharedMemory SharedMemory::create(const char*, std::size_t bytes) {
+    if (bytes == 0)
+        fail(base::Code::InvalidArgument, "empty shared memory", 0);
+    static std::atomic<unsigned> counter{0};
+    Fd fd;
+    for (int attempt = 0; attempt < 100 && !fd; ++attempt) {
+        char name[32];   // (macOS takes 31 characters at most)
+        std::snprintf(name, sizeof name, "/sys-shm-%d-%u", int(::getpid()), counter.fetch_add(1));
+        fd = Fd(::shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600));
+        if (fd)
+            ::shm_unlink(name);
+        else if (errno != EEXIST)
+            break;
+    }
+    if (!fd)
+        fail(base::Code::Internal, "shm_open", errno);
+    if (::ftruncate(fd.get(), static_cast<off_t>(bytes)) != 0)
+        fail(base::Code::ResourceExhausted, "ftruncate", errno);
+    return map(std::move(fd), bytes);
+}
+
+SharedMemory SharedMemory::adopt(Fd fd, std::size_t maxBytes) {
+    if (!fd)
+        fail(base::Code::InvalidArgument, "no descriptor", 0);
+    struct stat st {};
+    if (::fstat(fd.get(), &st) != 0 || st.st_size <= 0)
+        fail(base::Code::InvalidArgument, "shared memory has no size", 0);
+    // A shared memory object whose size is set refuses every ftruncate, also one to the size it has. A file takes it.
+    if (::ftruncate(fd.get(), st.st_size) == 0)
+        fail(base::Code::FailedPrecondition, "shared memory is not sealed against resizing", 0);
     const std::size_t bytes = static_cast<std::size_t>(st.st_size);
     if (bytes > maxBytes)
         fail(base::Code::OutOfRange, "shared memory is larger than allowed", 0);

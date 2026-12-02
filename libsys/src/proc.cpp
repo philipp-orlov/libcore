@@ -75,6 +75,9 @@ void trimHeap() noexcept {}
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 namespace sys {
 
@@ -94,6 +97,13 @@ std::size_t residentBytes() noexcept {
     if (std::sscanf(buf, "%llu %llu", &size, &resident) != 2)
         return 0;
     return static_cast<std::size_t>(resident) * static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+#elif defined(__APPLE__)
+    // The footprint: what Activity Monitor shows as Memory. Pages given back with vmDiscard are not in it.
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (::task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+        return 0;
+    return static_cast<std::size_t>(info.phys_footprint);
 #else
     return 0;
 #endif

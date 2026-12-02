@@ -68,6 +68,10 @@ TEST(samplingAllocatesNothingAfterTheFirstTick) {
     hw::NetworkSampler net;
     std::vector<hw::ProcessSample> out;
     for (int i = 0; i < 3; ++i) { procs.sample(10, out); (void)net.sample(); }   // warm up tables and vector
+#if defined(__APPLE__)
+    // Most process names of macOS are longer than the string's inline buffer: each output slot gets its room first.
+    for (hw::ProcessSample& p : out) p.name.reserve(64);
+#endif
     bench::AllocScope scope;
     for (int i = 0; i < 300; ++i) { procs.sample(10, out); (void)net.sample(); }
     // The only allocations left are a process name longer than the string's 15-byte inline buffer (the kernel reports
