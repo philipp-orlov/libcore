@@ -16,6 +16,26 @@ TEST(fnv1aMatchesPublishedVectors) {
     CHECK_EQ(base::fnv1a32("test.everything.Child"), base::fnv1a32(std::string("test.everything.Child")));
 }
 
+TEST(fnv1a64ConstantsMatchPublishedVectors) {
+    auto fnv1a64 = [](std::string_view text) {
+        uint64_t hash = base::kFnv64Offset;
+        for (char c : text)
+            hash = (hash ^ static_cast<uint8_t>(c)) * base::kFnv64Prime;
+        return hash;
+    };
+    CHECK_EQ(fnv1a64(""), 0xcbf29ce484222325ull);
+    CHECK_EQ(fnv1a64("a"), 0xaf63dc4c8601ec8cull);
+    CHECK_EQ(fnv1a64("foobar"), 0x85944171f73967e8ull);
+}
+
+TEST(hashPointerMixesByTheGoldenRatio) {
+    static_assert(base::kGoldenRatio64 == 0x9E3779B97F4A7C15ull);
+    int x = 0;
+    uint64_t v = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(&x)) >> 4;
+    v *= base::kGoldenRatio64;
+    CHECK_EQ(base::hashPointer(&x), static_cast<std::size_t>(v ^ (v >> 29)));
+}
+
 namespace {
 std::string sha256Hex(const std::string& text) {
     uint8_t digest[32];

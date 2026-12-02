@@ -22,6 +22,16 @@ TEST(base64Rfc4648Vectors) {
     }
 }
 
+TEST(base64AlphabetsAreTheRfc4648Ones) {
+    CHECK_EQ(sizeof base::kBase64Alphabet, std::size_t(65));
+    CHECK_EQ(sizeof base::kBase64UrlAlphabet, std::size_t(65));
+    const std::string bytes = "\xfb\xff\xbf";  // every sextet is 62 or 63
+    CHECK_EQ(base::base64Encode(bytes.data(), bytes.size()), std::string("+/+/"));
+    CHECK_EQ(std::string(base::kBase64Alphabet).substr(62), std::string("+/"));
+    CHECK_EQ(std::string(base::kBase64UrlAlphabet).substr(62), std::string("-_"));
+    CHECK_EQ(std::string(base::kBase64Alphabet, 62), std::string(base::kBase64UrlAlphabet, 62));
+}
+
 TEST(base64StrictRejectsBadInput) {
     char buf[16];
     std::size_t n = 0;

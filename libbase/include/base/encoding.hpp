@@ -12,6 +12,11 @@
 
 namespace base {
 
+// The two RFC 4648 alphabets, for code that must encode or decode with options of its own: the standard one
+// (section 4), which every function here uses, and the URL- and filename-safe one (section 5).
+inline constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+inline constexpr char kBase64UrlAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 // Bytes needed for the padded base64 text of `n` input bytes (no terminator).
 constexpr std::size_t base64Size(std::size_t n) noexcept { return ((n + 2) / 3) * 4; }
 

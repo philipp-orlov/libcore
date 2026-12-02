@@ -11,7 +11,6 @@ namespace base {
 
 namespace {
 
-constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 constexpr std::uint8_t kBad = 0xFF;
 
 constexpr std::array<std::uint8_t, 256> makeReverse() {
@@ -19,7 +18,7 @@ constexpr std::array<std::uint8_t, 256> makeReverse() {
     for (auto& v : t)
         v = kBad;
     for (int i = 0; i < 64; ++i)
-        t[static_cast<unsigned char>(kAlphabet[i])] = static_cast<std::uint8_t>(i);
+        t[static_cast<unsigned char>(kBase64Alphabet[i])] = static_cast<std::uint8_t>(i);
     return t;
 }
 constexpr std::array<std::uint8_t, 256> kReverse = makeReverse();
@@ -32,23 +31,23 @@ std::size_t base64Encode(const void* data, std::size_t len, char* out) noexcept 
     std::size_t i = 0;
     for (; i + 3 <= len; i += 3) {
         const std::uint32_t n = (std::uint32_t{in[i]} << 16) | (std::uint32_t{in[i + 1]} << 8) | in[i + 2];
-        *o++ = kAlphabet[(n >> 18) & 0x3F];
-        *o++ = kAlphabet[(n >> 12) & 0x3F];
-        *o++ = kAlphabet[(n >> 6) & 0x3F];
-        *o++ = kAlphabet[n & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 18) & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 12) & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 6) & 0x3F];
+        *o++ = kBase64Alphabet[n & 0x3F];
     }
     const std::size_t rem = len - i;
     if (rem == 1) {
         const std::uint32_t n = std::uint32_t{in[i]} << 16;
-        *o++ = kAlphabet[(n >> 18) & 0x3F];
-        *o++ = kAlphabet[(n >> 12) & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 18) & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 12) & 0x3F];
         *o++ = '=';
         *o++ = '=';
     } else if (rem == 2) {
         const std::uint32_t n = (std::uint32_t{in[i]} << 16) | (std::uint32_t{in[i + 1]} << 8);
-        *o++ = kAlphabet[(n >> 18) & 0x3F];
-        *o++ = kAlphabet[(n >> 12) & 0x3F];
-        *o++ = kAlphabet[(n >> 6) & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 18) & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 12) & 0x3F];
+        *o++ = kBase64Alphabet[(n >> 6) & 0x3F];
         *o++ = '=';
     }
     return static_cast<std::size_t>(o - out);

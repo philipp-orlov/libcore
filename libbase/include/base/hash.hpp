@@ -10,6 +10,14 @@
 
 namespace base {
 
+// The 64-bit golden ratio: the odd integer nearest 2^64 / phi. Multiplying by it spreads the bits of an integer key
+// over the high bits of the product, which is what a table indexed by the top bits of a hash wants.
+inline constexpr uint64_t kGoldenRatio64 = 0x9E3779B97F4A7C15ull;
+
+// FNV-1a, 64 bit: the offset basis and the prime. Step as fnv1a32 does: hash = (hash ^ byte) * kFnv64Prime.
+inline constexpr uint64_t kFnv64Offset = 14695981039346656037ull;
+inline constexpr uint64_t kFnv64Prime = 1099511628211ull;
+
 // FNV-1a, 32 bit. This is how libbufs turns "ns.Type" into a type id and librpc turns "ns.Service.Method" into a
 // method id: both are on the wire, so the result for a given name must never change.
 constexpr uint32_t fnv1a32(std::string_view text) noexcept {
@@ -28,7 +36,7 @@ uint64_t hashBytes64(const void* data, std::size_t size) noexcept;
 // Mixes a pointer into a table index. The low bits of an aligned pointer never vary, so they are dropped first.
 inline std::size_t hashPointer(const void* p) noexcept {
     uint64_t v = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(p)) >> 4;
-    v *= 0x9E3779B97F4A7C15ull;
+    v *= kGoldenRatio64;
     return static_cast<std::size_t>(v ^ (v >> 29));
 }
 

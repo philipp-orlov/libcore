@@ -9,7 +9,7 @@ namespace base {
 
 uint64_t hashBytes64(const void* data, std::size_t n) noexcept {
     const char* p = static_cast<const char*>(data);
-    constexpr uint64_t k1 = 0x9E3779B97F4A7C15ull, k2 = 0xC2B2AE3D27D4EB4Full;
+    constexpr uint64_t k1 = kGoldenRatio64, k2 = 0xC2B2AE3D27D4EB4Full;
     auto load64 = [](const char* q) {
         uint64_t w;
         std::memcpy(&w, q, 8);
