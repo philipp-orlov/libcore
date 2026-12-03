@@ -19,9 +19,7 @@
 #include <cstring>
 
 #include "sys/errno.hpp"
-#if !defined(_WIN32)
 #include "sys/process.hpp"
-#endif
 
 namespace tar {
 
@@ -238,7 +236,6 @@ private:
     std::size_t pos_ = 0;
 };
 
-#if !defined(_WIN32)  // sys::Process is POSIX only
 class ProcessSource final : public ByteSource {
 public:
     explicit ProcessSource(std::vector<std::string> argv) : name_(argv.empty() ? std::string() : argv[0]) {
@@ -263,7 +260,6 @@ private:
     sys::Process process_;
     bool done_ = false;
 };
-#endif
 
 class FileSink final : public ByteSink {
 public:
@@ -305,12 +301,7 @@ private:
 std::unique_ptr<ByteSource> openFileSource(const std::string& path) { return std::make_unique<FileSource>(path); }
 std::unique_ptr<ByteSource> makeMemorySource(base::Slice bytes) { return std::make_unique<MemorySource>(bytes); }
 std::unique_ptr<ByteSource> makeProcessSource(std::vector<std::string> argv) {
-#if defined(_WIN32)
-    (void)argv;
-    throw base::Error(base::Code::Unimplemented, "tar: a process source is not supported on Windows");
-#else
     return std::make_unique<ProcessSource>(std::move(argv));
-#endif
 }
 std::unique_ptr<ByteSink> openFileSink(const std::string& path, unsigned mode) { return std::make_unique<FileSink>(path, mode); }
 std::unique_ptr<ByteSink> makeStringSink(std::string* out) { return std::make_unique<StringSink>(out); }

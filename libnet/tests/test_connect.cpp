@@ -3,7 +3,11 @@
 
 // net::TcpConnect and the address helpers: a connect to a listener on the same loop, bytes both ways over the
 // connection it gives, a refused port, a cancel, literals and localhost, a name through the resolver.
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <string>
@@ -119,6 +123,7 @@ TEST(aPendingReadIsWithdrawn)
     CHECK(!first);
 }
 
+#if !defined(_WIN32)  // the loop has no Unix domain sockets on Windows
 TEST(unixDomainSockets)
 {
     net::IoLoop loop;
@@ -145,5 +150,6 @@ TEST(unixDomainSockets)
     CHECK_EQ(got, std::string("over unix"));
     ::unlink(path.c_str());
 }
+#endif
 
 int main() { return tst::runAll("connect"); }

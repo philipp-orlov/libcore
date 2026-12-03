@@ -393,6 +393,46 @@ int symlink(const char* target, const char* path) noexcept
     return ::CreateSymbolicLinkW(p.c_str(), t.c_str(), flags) ? 0 : lastError();
 }
 
+int junction(const char* target, const char* path) noexcept
+{
+    const std::wstring t = backslashes(wide(target)), p = wide(path);
+    std::wstring resolved = t;
+    if (!(t.size() > 1 && t[1] == L':') && !(!t.empty() && isSeparator(t[0]))) {
+        const std::size_t slash = p.find_last_of(L"/\\");
+        if (slash != std::wstring::npos)
+            resolved = p.substr(0, slash + 1) + t;
+    }
+    std::wstring full(32768, L'\0');
+    full.resize(::GetFullPathNameW(resolved.c_str(), DWORD(full.size()), full.data(), nullptr));
+    if (full.empty())
+        return lastError();
+    // A mount point's reparse data: the tag, the length, the two names' offsets and lengths in bytes, then the names,
+    // the one the system follows (\??\C:\...) and the one it shows, each ended by a NUL.
+    const std::wstring substitute = L"\\??\\" + full;
+    const std::size_t substituteBytes = substitute.size() * 2, printBytes = full.size() * 2;
+    const std::size_t dataBytes = 8 + substituteBytes + 2 + printBytes + 2;
+    if (8 + dataBytes > MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+        return ENAMETOOLONG;
+    std::wstring data{wchar_t(IO_REPARSE_TAG_MOUNT_POINT & 0xFFFF), wchar_t(IO_REPARSE_TAG_MOUNT_POINT >> 16),
+                      wchar_t(dataBytes), 0, 0, wchar_t(substituteBytes), wchar_t(substituteBytes + 2), wchar_t(printBytes)};
+    data.append(substitute).push_back(L'\0');
+    data.append(full).push_back(L'\0');
+    if (!::CreateDirectoryW(p.c_str(), nullptr))
+        return lastError();
+    int e = 0;
+    {
+        Handle f{::CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+        DWORD got = 0;
+        if (f.h == INVALID_HANDLE_VALUE ||
+            !::DeviceIoControl(f.h, FSCTL_SET_REPARSE_POINT, data.data(), DWORD(data.size() * 2), nullptr, 0, &got, nullptr))
+            e = lastError();
+    }
+    if (e)
+        ::RemoveDirectoryW(p.c_str());
+    return e;
+}
+
 int readLink(const char* path, std::string& out)
 {
     Handle f{openForInfo(wide(path), 0, false)};
@@ -538,8 +578,8 @@ int open(const char* path, int flags, unsigned mode, int& fd) noexcept
             if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
                 return EISDIR;
         }
-        if (e == ERROR_FILE_EXISTS)
-            return EEXIST;
+        if (e == ERROR_FILE_EXISTS)  // without O_EXCL it is a directory in the way (as libuv)
+            return (flags & _O_CREAT) && !(flags & _O_EXCL) ? EISDIR : EEXIST;
         return errnoOfWin32(e);
     }
     fd = ::_open_osfhandle(intptr_t(h), (flags & (_O_RDONLY | _O_WRONLY | _O_RDWR | _O_APPEND)) | _O_BINARY);

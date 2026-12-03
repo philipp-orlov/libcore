@@ -5,12 +5,14 @@
 // Linux: a memfd sealed against shrinking and growing (a peer that shrank the file would make the reader die with
 // SIGBUS). The descriptor stays open so it can be passed with SCM_RIGHTS. macOS: POSIX shared memory with its name
 // removed at once; the system lets its size be set one time only, and adopt() sees the size as whole pages. Windows:
-// not implemented yet (a named file mapping); the functions throw Unimplemented there.
+// a section backed by the paging file, which nobody can resize; there is a handle instead of a descriptor (another
+// process gets it with DuplicateHandle), and adopt() sees the size as whole pages.
 // Failures throw base::Error with errno in detail().
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include "sys/fd.hpp"
 
@@ -32,19 +34,34 @@ public:
     static SharedMemory create(const char* label, std::size_t bytes);
     // Maps memory another process created with create(). Refuses a descriptor that is not sealed against resizing, has
     // no size, or is larger than `maxBytes` (what a peer may make this process map).
+#if defined(_WIN32)
+    // Takes the handle over: it is closed with the mapping, and also when adopt() throws.
+    static SharedMemory adopt(void* section, std::size_t maxBytes = std::size_t{1} << 32);
+#else
     static SharedMemory adopt(Fd fd, std::size_t maxBytes = std::size_t{1} << 32);
+#endif
 
     std::uint8_t* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }
+#if defined(_WIN32)
+    void* handle() const noexcept { return section_; }
+#else
     int fd() const noexcept { return fd_.get(); }
     Fd releaseFd() noexcept { return std::move(fd_); }
+#endif
     explicit operator bool() const noexcept { return data_ != nullptr; }
 
 private:
+#if !defined(_WIN32)
     static SharedMemory map(Fd fd, std::size_t bytes);
+#endif
     void unmap() noexcept;
 
+#if defined(_WIN32)
+    void* section_ = nullptr;
+#else
     Fd fd_;
+#endif
     std::uint8_t* data_ = nullptr;
     std::size_t size_ = 0;
 };

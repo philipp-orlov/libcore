@@ -7,7 +7,11 @@
 #include <stdexcept>
 
 #include "hw/nvidia_smi_provider.hpp"
+#if defined(_WIN32)
+#include "sys/child.hpp"
+#else
 #include <unistd.h>
+#endif
 
 #include <cstdlib>
 #include <string_view>
@@ -20,6 +24,10 @@ namespace hw {
 
 bool commandExists(const std::string& command)
 {
+#if defined(_WIN32)
+    const char* path = std::getenv("PATH");
+    return !command.empty() && !sys::findProgram(command, path ? path : "").empty();
+#else
     // A PATH scan with access(X_OK): no shell, so a name can never be interpreted as shell syntax.
     if (command.empty() || command.find('/') != std::string::npos)
         return !command.empty() && ::access(command.c_str(), X_OK) == 0;
@@ -34,6 +42,7 @@ bool commandExists(const std::string& command)
             return true;
     }
     return false;
+#endif
 }
 
 std::unique_ptr<MetricsProvider> createProvider(const std::string& providerName,

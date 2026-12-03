@@ -3,12 +3,20 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#define getpid _getpid
+#define unlink _unlink
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -42,7 +50,7 @@ lg::LoggerOptions plain() {
     o.level = lg::Level::Trace;
     return o;
 }
-std::string tmpPath(const char* name) { return std::string("/tmp/liblog_test_") + name + "_" + std::to_string(::getpid()); }
+std::string tmpPath(const char* name) { return (std::filesystem::temp_directory_path() / "liblog_test_").generic_string() + name + "_" + std::to_string(::getpid()); }
 }  // namespace
 
 TEST(formatsLevelsAndKeepsOrderOfOneThread) {
@@ -185,7 +193,9 @@ TEST(fileSinkModeNoFollowRotateReopen) {
         log.addSink(std::move(sink));
         struct stat st {};
         CHECK_EQ(::stat(path.c_str(), &st), 0);
+#if !defined(_WIN32)  // Windows has no Unix modes
         CHECK_EQ(st.st_mode & 0777, 0600u);
+#endif
         for (int i = 0; i < 200; ++i) log.write(lg::Level::Info, "line number %d with some padding to fill the file", i);
         log.flush();
         CHECK_EQ(::stat((path + ".1").c_str(), &st), 0);      // rotated
@@ -199,6 +209,7 @@ TEST(fileSinkModeNoFollowRotateReopen) {
         std::string all((std::istreambuf_iterator<char>(in)), {});
         CHECK(all.find("after reopen") != std::string::npos);
     }
+#if !defined(_WIN32)  // (a symlink takes a privilege on Windows, and the sink has no O_NOFOLLOW there)
     // O_NOFOLLOW: a symlink at the log path is refused.
     const std::string link = path + ".link";
     ::unlink(link.c_str());
@@ -208,6 +219,7 @@ TEST(fileSinkModeNoFollowRotateReopen) {
     std::string err;
     CHECK(lg::makeFileSink(fo2, &err) == nullptr);
     CHECK(!err.empty());
+#endif
     for (const char* suffix : {"", ".1", ".2", ".moved", ".link"}) ::unlink((path + suffix).c_str());
 }
 

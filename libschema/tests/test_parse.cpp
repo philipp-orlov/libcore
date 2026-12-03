@@ -1,8 +1,14 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(_WIN32)
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
@@ -13,8 +19,8 @@
 
 namespace {
 std::string dir() {
-    static const std::string d = "/tmp/libschema_test_" + std::to_string(::getpid());
-    static const bool made = ::system(("mkdir -p " + d).c_str()) == 0;
+    static const std::string d = (std::filesystem::temp_directory_path() / "libschema_test_").generic_string() + std::to_string(::getpid());
+    static const bool made = std::filesystem::create_directories(d);
     (void)made;
     return d;
 }

@@ -2,10 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#define getpid _getpid
+#define unlink _unlink
+#define rmdir _rmdir
+#else
 #include <unistd.h>
+#endif
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
@@ -25,12 +36,16 @@ void spit(const std::string& path, const std::string& bytes) {
     std::ofstream out(path, std::ios::binary);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
-std::string tmp(const char* name) { return std::string("/tmp/libtar_test_") + name + "_" + std::to_string(::getpid()); }
+std::string tmp(const char* name) { return (std::filesystem::temp_directory_path() / "libtar_test_").generic_string() + name + "_" + std::to_string(::getpid()); }
 
 // Runs a program and returns its stdout.
 std::string run(std::vector<std::string> argv) {
     sys::Process::Options o;
     o.argv = std::move(argv);
+#if defined(_WIN32)  // the tar of Windows, not a GNU tar that a Git installation puts on PATH (it reads "C:" as a host)
+    if (o.argv[0] == "tar")
+        o.argv[0] = std::string(std::getenv("SystemRoot")) + "\\System32\\tar.exe";
+#endif
     sys::Process p = sys::Process::spawn(o);
     std::string out;
     char buf[4096];
@@ -117,14 +132,17 @@ TEST(writerOutputIsReadableByTarAndByUs) {
 
     const std::string path = tmp("writer.tar");
     spit(path, bytes);
-    const std::string listing = run({"tar", "-tf", path});
+    std::string listing = run({"tar", "-tf", path});
+#if defined(_WIN32)  // the tar of Windows (bsdtar) ends its lines with "\r\n"
+    listing.erase(std::remove(listing.begin(), listing.end(), '\r'), listing.end());
+#endif
     CHECK(listing.find("a.txt\n") != std::string::npos);
     CHECK(listing.find("dir/b.bin\n") != std::string::npos);
     CHECK(listing.find(longName + "\n") != std::string::npos);
     CHECK(listing.find(unsplittable + "\n") != std::string::npos);
     CHECK_EQ(run({"tar", "-xOf", path, "a.txt"}), std::string("hello"));
     CHECK_EQ(run({"tar", "-xOf", path, "dir/b.bin"}), std::string(1000, 'x'));
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     CHECK(run({"tar", "-tvf", path}).find(" core   core ") != std::string::npos);   // owner and group names (bsdtar)
 #else
     CHECK(run({"tar", "-tvf", path}).find(" core/core ") != std::string::npos);   // owner and group names
@@ -147,7 +165,7 @@ TEST(writerOutputIsReadableByTarAndByUs) {
 
 TEST(readsArchivesMadeByTarInEveryFormat) {
     const std::string dir = tmp("src");
-    ::mkdir(dir.c_str(), 0755);
+    std::filesystem::create_directory(dir);
     spit(dir + "/one.txt", "first file");
     spit(dir + "/two.bin", std::string(5000, 'z'));
     const std::string longBase(150, 'q');
@@ -158,8 +176,8 @@ TEST(readsArchivesMadeByTarInEveryFormat) {
         if (plain)
             run({"tar", "--format=ustar", "-C", dir, "-cf", archive, "one.txt", "two.bin"});
         else
-#if defined(__APPLE__)
-            // The tar of macOS (bsdtar) names the GNU format gnutar. It has no oldgnu.
+#if defined(__APPLE__) || defined(_WIN32)
+            // The tar of macOS and Windows (bsdtar) names the GNU format gnutar. It has no oldgnu.
             run({"tar", std::string("--format=") + (std::string(format) == "gnu" ? "gnutar" : format), "-C", dir, "-cf", archive,
                  "one.txt", "two.bin", longBase});
 #else
@@ -188,6 +206,7 @@ TEST(readsArchivesMadeByTarInEveryFormat) {
     ::rmdir(dir.c_str());
 }
 
+#if !defined(_WIN32)  // Windows files have no Unix modes for tar to read
 TEST(modesComeFromTheHeader) {
     const std::string dir = tmp("modes");
     ::mkdir(dir.c_str(), 0755);
@@ -210,6 +229,7 @@ TEST(modesComeFromTheHeader) {
     for (const char* f : {"/run.sh", "/data.txt"}) ::unlink((dir + f).c_str());
     ::rmdir(dir.c_str());
 }
+#endif
 
 TEST(hugeSizeUsesPaxAndRoundTrips) {
     std::string bytes;
@@ -333,20 +353,30 @@ TEST(processSourceRunsNoShell) {
     { auto sink = tar::makeStringSink(&bytes); tar::Writer w(*sink); w.addFile("x", base::Slice("data"), 0); w.finish(); }
     spit(path, bytes);
     {
+#if defined(_WIN32)
+        tar::Reader r(tar::makeProcessSource({"cmd.exe", "/d", "/c", "type", std::filesystem::path(path).make_preferred().string()}));
+#else
         tar::Reader r(tar::makeProcessSource({"/bin/cat", path}));
+#endif
         const auto items = readAll(r);
         CHECK_EQ(items.size(), 1u);
         CHECK_EQ(items[0].data, std::string("data"));
     }
     // A failing command is an error at the end of the stream.
     bool failed = false;
+#if defined(_WIN32)
+    try { tar::Reader r(tar::makeProcessSource({"cmd.exe", "/d", "/c", "exit 1"})); tar::Entry e; r.next(e); } catch (const base::Error&) { failed = true; }
+#else
     try { tar::Reader r(tar::makeProcessSource({"/bin/false"})); tar::Entry e; r.next(e); } catch (const base::Error&) { failed = true; }
+#endif
     CHECK(failed);
+#if !defined(_WIN32)  // (cmd.exe reads its line as shell syntax: nothing to prove there)
     // Shell syntax in an argument is just a file name that does not exist.
     bool missing = false;
     try { tar::Reader r(tar::makeProcessSource({"/bin/cat", "$(touch /tmp/libtar_must_not_exist); x"})); tar::Entry e; r.next(e); } catch (const base::Error&) { missing = true; }
     CHECK(missing);
     CHECK(::access("/tmp/libtar_must_not_exist", F_OK) != 0);
+#endif
     ::unlink(path.c_str());
 }
 

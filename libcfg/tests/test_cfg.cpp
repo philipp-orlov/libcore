@@ -9,6 +9,11 @@
 #include "cfg/cfg.hpp"
 #include "mini_test.hpp"
 
+#if defined(_WIN32)
+static int setenv(const char* name, const char* value, int) { return ::_putenv_s(name, value); }
+static int unsetenv(const char* name) { return ::_putenv_s(name, ""); }
+#endif
+
 namespace {
 struct Opts {
     std::uint16_t port = 0;

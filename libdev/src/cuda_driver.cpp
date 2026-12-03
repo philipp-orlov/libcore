@@ -1,7 +1,11 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <cstdlib>
 
@@ -13,6 +17,16 @@
 namespace dev {
 
 namespace {
+
+#if defined(_WIN32)
+void* openLibrary(const char* name) { return reinterpret_cast<void*>(::LoadLibraryA(name)); }
+void* findSymbol(void* lib, const char* name) { return reinterpret_cast<void*>(::GetProcAddress(static_cast<HMODULE>(lib), name)); }
+void closeLibrary(void* lib) { ::FreeLibrary(static_cast<HMODULE>(lib)); }
+#else
+void* openLibrary(const char* name) { return ::dlopen(name, RTLD_NOW | RTLD_LOCAL); }
+void* findSymbol(void* lib, const char* name) { return ::dlsym(lib, name); }
+void closeLibrary(void* lib) { ::dlclose(lib); }
+#endif
 
 // cudaError_t is an int; 0 is success. The signatures below are the stable C ABI of libcudart.
 using Err = int;
@@ -39,10 +53,10 @@ struct Table {
 class Cuda final : public Driver {
 public:
     explicit Cuda(void* lib) : lib_(lib) {}
-    ~Cuda() override { if (lib_) ::dlclose(lib_); }
+    ~Cuda() override { if (lib_) closeLibrary(lib_); }
     bool load(std::string* error) {
         auto sym = [&](const char* name, auto& slot) {
-            slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(::dlsym(lib_, name));
+            slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(findSymbol(lib_, name));
             if (!slot && error) *error = std::string("libcudart is missing ") + name;
             return slot != nullptr;
         };
@@ -85,16 +99,20 @@ std::unique_ptr<Driver> makeCudaDriver(std::string* error) {
     // CUDA install does not always put its lib64 on the loader path). CUDA 13 first: sm_120/121 parts need it.
     void* lib = nullptr;
     if (const char* forced = std::getenv("CORE_CUDART"); forced && *forced)
-        lib = ::dlopen(forced, RTLD_NOW | RTLD_LOCAL);
+        lib = openLibrary(forced);
     static const char* const kNames[] = {
+#if defined(_WIN32)
+        "cudart64_13.dll", "cudart64_12.dll", "cudart64_110.dll",
+#else
         "libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0",
         "/usr/local/cuda/lib64/libcudart.so", "/usr/local/cuda/targets/sbsa-linux/lib/libcudart.so",
         "/usr/local/cuda/targets/x86_64-linux/lib/libcudart.so", "/usr/local/cuda/targets/aarch64-linux/lib/libcudart.so",
+#endif
     };
     for (const char* name : kNames) {
         if (lib)
             break;
-        lib = ::dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        lib = openLibrary(name);
     }
     if (!lib) {
         if (error) *error = "libcudart is not installed (set CORE_CUDART to its path)";

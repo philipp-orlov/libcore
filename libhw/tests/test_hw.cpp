@@ -1,6 +1,12 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(_WIN32)
+#include <process.h>
+#define getpid _getpid
+#else
+#include <unistd.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -68,8 +74,8 @@ TEST(samplingAllocatesNothingAfterTheFirstTick) {
     hw::NetworkSampler net;
     std::vector<hw::ProcessSample> out;
     for (int i = 0; i < 3; ++i) { procs.sample(10, out); (void)net.sample(); }   // warm up tables and vector
-#if defined(__APPLE__)
-    // Most process names of macOS are longer than the string's inline buffer: each output slot gets its room first.
+#if defined(__APPLE__) || defined(_WIN32)
+    // Most process names of Windows and macOS are longer than the string's inline buffer: each output slot gets its room first.
     for (hw::ProcessSample& p : out) p.name.reserve(64);
 #endif
     bench::AllocScope scope;

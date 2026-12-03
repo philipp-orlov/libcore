@@ -3,6 +3,12 @@ add_library(core::base ALIAS core_base)
 target_include_directories(core_base PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(core_base PUBLIC cxx_std_17)
 core_target_defaults(core_base)
+# clang-cl: __builtin_cpu_supports reads a table of compiler-rt's builtins, which lld-link does not add by itself.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:--rtlib=compiler-rt /clang:-print-libgcc-file-name
+                    OUTPUT_VARIABLE CORE_CLANG_BUILTINS OUTPUT_STRIP_TRAILING_WHITESPACE)
+    target_link_libraries(core_base PUBLIC "$<BUILD_INTERFACE:${CORE_CLANG_BUILTINS}>")
+endif()
 
 if(CORE_BUILD_TESTS)
     set(_xxh3_sources tests/test_xxh3.cpp tests/xxh3_reference.cpp)

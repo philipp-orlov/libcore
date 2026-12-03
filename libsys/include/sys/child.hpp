@@ -38,6 +38,8 @@ struct SpawnOptions
     int stdioFd[3] = {-1, -1, -1};
     bool detached = false;  ///< a new session (setsid): the child outlives a terminal's hangup of the parent
     bool verbatimArguments = false;  ///< Windows: the arguments joined by spaces as they are, not quoted (cmd.exe /s /c)
+    bool mergeStderr = false;        ///< Windows: the child's stderr is its stdout, whatever stdio[2] says
+    void* job = nullptr;             ///< Windows: a job object that the child is in from its first instruction
     int uid = -1, gid = -1;
 };
 

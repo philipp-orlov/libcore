@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdlib>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <map>
 #include <mutex>
 #include <set>
@@ -15,12 +18,27 @@ namespace {
 
 thread_local int t_device = 0;
 
+void* alignedMalloc(std::size_t bytes) noexcept {
+#if defined(_WIN32)
+    return ::_aligned_malloc(bytes, 256);
+#else
+    return std::aligned_alloc(256, bytes);
+#endif
+}
+void alignedFree(void* p) noexcept {
+#if defined(_WIN32)
+    ::_aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
 class Host final : public HostDriver {
 public:
     Host(int devices, std::size_t perDevice) : devices_(devices), cap_(perDevice), used_(static_cast<std::size_t>(devices), 0) {}
     ~Host() override {
         for (auto& [p, info] : allocations_)
-            std::free(p);
+            alignedFree(p);
     }
     const char* name() const noexcept override { return "host"; }
     int deviceCount() override { return devices_; }
@@ -35,7 +53,7 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         if (cap_ && used_[t_device] + bytes > cap_)
             return nullptr;
-        void* p = std::aligned_alloc(256, (bytes + 255) & ~std::size_t{255});
+        void* p = alignedMalloc((bytes + 255) & ~std::size_t{255});
         if (!p)
             return nullptr;
         allocations_[p] = {t_device, bytes};
@@ -52,7 +70,7 @@ public:
         }
         used_[it->second.device] -= it->second.bytes;
         allocations_.erase(it);
-        std::free(p);
+        alignedFree(p);
     }
     bool memInfo(std::size_t* freeBytes, std::size_t* totalBytes) override {
         std::lock_guard<std::mutex> g(mu_);

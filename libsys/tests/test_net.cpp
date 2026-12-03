@@ -1,7 +1,12 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <netinet/in.h>
+#endif
 
 #include "mini_test.hpp"
 #include "sys/net.hpp"
@@ -31,8 +36,13 @@ TEST(socketOptions) {
     CHECK(sys::setReuseAddr(s));
     CHECK(sys::setReusePort(s));
     sys::closeSocket(s);
+#if defined(_WIN32)
+    CHECK(sys::wouldBlock(WSAEWOULDBLOCK));
+    CHECK(!sys::wouldBlock(WSAECONNRESET));
+#else
     CHECK(sys::wouldBlock(EAGAIN));
     CHECK(!sys::wouldBlock(ECONNRESET));
+#endif
     CHECK(!sys::setNonBlocking(-1));
 }
 

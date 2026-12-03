@@ -44,13 +44,13 @@ void readThermalZones(Sample& out)
         if (zone.rfind("thermal_zone", 0) != 0)
             continue;
 
-        std::string type = readFile((entry.path() / "type").c_str());
+        std::string type = readFile((entry.path() / "type").string().c_str());
         while (!type.empty() && (type.back() == '\n' || type.back() == '\r'))
             type.pop_back();
         if (type.empty())
             continue;
 
-        std::istringstream tempStream(readFile((entry.path() / "temp").c_str()));
+        std::istringstream tempStream(readFile((entry.path() / "temp").string().c_str()));
         long milliC = 0;
         if (!(tempStream >> milliC))
             continue;

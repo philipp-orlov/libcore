@@ -1,6 +1,13 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(_WIN32)
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <stdexcept>
@@ -100,7 +107,15 @@ TEST(workerNamesAndAffinity) {
     std::atomic<bool> ok{false};
     pool.tryEnqueue([&] {
         char name[32] = {};
+#if defined(_WIN32)
+        PWSTR wide = nullptr;
+        if (SUCCEEDED(::GetThreadDescription(::GetCurrentThread(), &wide))) {
+            ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, name, sizeof name - 1, nullptr, nullptr);
+            ::LocalFree(wide);
+        }
+#else
         pthread_getname_np(pthread_self(), name, sizeof name);
+#endif
         ok = std::string(name).rfind("svc-", 0) == 0 && sched::ThreadPool::onWorkerThread();
     });
     pool.shutdown();

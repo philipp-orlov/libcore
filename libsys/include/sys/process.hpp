@@ -43,7 +43,8 @@ public:
     // Sticky: later readLine() calls return Interrupted until the Process is destroyed. Thread-safe.
     void interrupt() noexcept;
 
-    // SIGTERM to the child's group, SIGKILL after `grace`, then reap. Safe to call twice.
+    // SIGTERM to the child's group, SIGKILL after `grace`, then reap. Safe to call twice. Windows has no signal that
+    // asks a process to end: the child and what it spawned are ended at once.
     void terminate(std::chrono::milliseconds grace = std::chrono::milliseconds(2000)) noexcept;
 
     // Waits for exit; returns the exit code, or 128 + signal. -1 if already reaped by terminate().
@@ -60,6 +61,11 @@ private:
     int exitCode_ = -1;
     std::atomic<bool> interrupted_{false};
     std::string pending_;
+#if defined(_WIN32)
+    struct Windows;            // the job, the wake event and the read in flight (process_windows.cpp)
+    Windows* windows_ = nullptr;
+    long readPipe(void* buffer, std::size_t size, std::chrono::milliseconds timeout);
+#endif
 };
 
 }  // namespace sys

@@ -8,6 +8,11 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#elif defined(_WIN32)
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include "sys/cpu.hpp"
@@ -130,6 +135,13 @@ void ThreadPool::workerLoop(unsigned index) {
     }
 #elif defined(__APPLE__)
     pthread_setname_np((options_.namePrefix + "-" + std::to_string(index)).c_str());
+#elif defined(_WIN32)
+    {
+        // (From a buffer on the stack: a worker may start inside someone's count of allocations.)
+        wchar_t name[64];
+        ::_snwprintf_s(name, _TRUNCATE, L"%hs-%u", options_.namePrefix.c_str(), index);
+        ::SetThreadDescription(::GetCurrentThread(), name);
+    }
 #endif
     if (!options_.cpus.empty())
         sys::pinThisThread(options_.cpus[index % options_.cpus.size()]);

@@ -7,6 +7,9 @@ target_compile_features(core_hw PUBLIC cxx_std_17)
 # NVML is loaded with dlopen at run time, never linked.
 target_link_libraries(core_hw PUBLIC core::sys core::base ${CMAKE_DL_LIBS})
 core_target_defaults(core_hw)
+if(WIN32)
+    target_link_libraries(core_hw PUBLIC advapi32)
+endif()
 
 if(CORE_BUILD_TESTS)
     add_executable(hw_test_hw tests/test_hw.cpp)

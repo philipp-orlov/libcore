@@ -59,6 +59,11 @@ int unlink(const char* path) noexcept;
 int rename(const char* from, const char* to) noexcept;
 int link(const char* existing, const char* path) noexcept;
 int symlink(const char* target, const char* path) noexcept;
+#if defined(_WIN32)
+/// A junction: a link to a directory that needs no privilege (a symbolic link does). A relative `target` is taken from
+/// the link's own directory, and the junction holds the absolute path.
+int junction(const char* target, const char* path) noexcept;
+#endif
 int readLink(const char* path, std::string& out);
 int realPath(const char* path, std::string& out);
 int chmod(const char* path, unsigned mode, bool followLinks = true) noexcept;

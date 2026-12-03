@@ -3,7 +3,14 @@
 
 #include "hw/probe.hpp"
 
+#if defined(_WIN32)
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dirent.h>
+#endif
 
 #include <cstring>
 
@@ -18,7 +25,13 @@
 namespace hw {
 
 namespace {
-bool exists(const char* path) { return ::access(path, F_OK) == 0; }
+bool exists(const char* path) {
+#if defined(_WIN32)
+    return ::GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    return ::access(path, F_OK) == 0;
+#endif
+}
 
 double meminfoMb(std::string_view text, std::string_view key) {
     Scanner lines(text);
@@ -57,6 +70,18 @@ Probe probe() {
     if (::sysctlbyname("hw.model", buffer, &length, nullptr, 0) == 0)
         p.model.assign(buffer, ::strnlen(buffer, length));
 #endif
+#if defined(_WIN32)
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof memory;
+    if (::GlobalMemoryStatusEx(&memory)) {
+        p.memTotalMb = static_cast<double>(memory.ullTotalPhys) / (1024.0 * 1024.0);
+        p.memAvailableMb = static_cast<double>(memory.ullAvailPhys) / (1024.0 * 1024.0);
+    }
+    DWORD length = sizeof buffer;
+    if (::RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName", RRF_RT_REG_SZ, nullptr,
+                       buffer, &length) == ERROR_SUCCESS)
+        p.model.assign(buffer, ::strnlen(buffer, length));
+#endif
     if (const long n = readTextFile("/proc/meminfo", buffer, sizeof buffer); n > 0) {
         const std::string_view text(buffer, static_cast<std::size_t>(n));
         p.memTotalMb = meminfoMb(text, "MemTotal:");
@@ -73,6 +98,7 @@ Probe probe() {
               p.model.find("Tegra") != std::string::npos;
     p.unifiedMemory = p.tegra;
 
+#if !defined(_WIN32)
     if (DIR* d = ::opendir("/proc/driver/nvidia/gpus")) {
         while (const dirent* e = ::readdir(d))
             if (e->d_name[0] != '.')
@@ -95,6 +121,7 @@ Probe probe() {
         }
         ::closedir(d);
     }
+#endif
     return p;
 }
 

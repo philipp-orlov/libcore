@@ -329,6 +329,12 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         }
     }
 
+    if (options.mergeStderr) {
+        closeHandle(parentEnd[2]);
+        closeHandle(childEnd[2]);
+        childEnd[2] = inheritable(childEnd[1]);
+    }
+
     // Only the three standard handles are inherited, whatever else of the parent's is inheritable at this moment.
     HANDLE inheritList[3];
     DWORD inheritCount = 0;
@@ -336,10 +342,13 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         if (h && h != INVALID_HANDLE_VALUE && std::find(inheritList, inheritList + inheritCount, h) == inheritList + inheritCount)
             inheritList[inheritCount++] = h;
     SIZE_T attributeBytes = 0;
-    ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
+    ::InitializeProcThreadAttributeList(nullptr, 2, 0, &attributeBytes);
     std::vector<unsigned char> attributeStorage(attributeBytes);
     auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
-    ::InitializeProcThreadAttributeList(attributes, 1, 0, &attributeBytes);
+    ::InitializeProcThreadAttributeList(attributes, 2, 0, &attributeBytes);
+    HANDLE job = options.job;
+    if (job)
+        ::UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr);
     if (inheritCount)
         ::UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritList, inheritCount * sizeof(HANDLE),
                                     nullptr, nullptr);

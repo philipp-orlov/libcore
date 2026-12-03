@@ -40,11 +40,18 @@ using ssize_t = long long;
 inline ssize_t rawWrite(int fd, const char* data, std::size_t size) {
     return ::_write(fd, data, static_cast<unsigned>(size > 0x40000000u ? 0x40000000u : size));
 }
+// Shared for deletion too, so that a log rotation can rename the file while it is open.
 inline int rawOpen(const char* path, unsigned mode) {
-    int fd = -1;
-    if (::_sopen_s(&fd, path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT, _SH_DENYNO,
-                   mode & 0200 ? _S_IREAD | _S_IWRITE : _S_IREAD) != 0)
+    const HANDLE h = ::CreateFileA(path, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                   mode & 0200 ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = sys::errnoOfWin32(::GetLastError());
         return -1;
+    }
+    const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_APPEND | _O_BINARY);
+    if (fd < 0)
+        ::CloseHandle(h);
     return fd;
 }
 inline int rawClose(int fd) { return ::_close(fd); }

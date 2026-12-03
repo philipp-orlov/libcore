@@ -7,7 +7,11 @@
 #pragma once
 
 #include <fcntl.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +21,19 @@ namespace hw {
 
 // Reads up to cap-1 bytes of `path`; NUL terminates. Returns the length, or -1 if the file cannot be opened.
 inline long readTextFile(const char* path, char* buffer, std::size_t cap) noexcept {
+#if defined(_WIN32)  // (no /proc there: the samplers ask the system)
+    const int fd = ::_open(path, _O_RDONLY | _O_BINARY);
+    if (fd < 0)
+        return -1;
+    std::size_t total = 0;
+    while (total + 1 < cap) {
+        const int n = ::_read(fd, buffer + total, static_cast<unsigned>(cap - 1 - total));
+        if (n <= 0)
+            break;
+        total += static_cast<std::size_t>(n);
+    }
+    ::_close(fd);
+#else
     const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -28,6 +45,7 @@ inline long readTextFile(const char* path, char* buffer, std::size_t cap) noexce
         total += static_cast<std::size_t>(n);
     }
     ::close(fd);
+#endif
     buffer[total] = '\0';
     return static_cast<long>(total);
 }

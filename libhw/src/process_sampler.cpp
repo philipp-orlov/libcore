@@ -3,8 +3,17 @@
 
 #include "hw/process_sampler.hpp"
 
+#if defined(_WIN32)
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#else
 #include <dirent.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -21,6 +30,10 @@ namespace hw {
 namespace {
 
 std::size_t slotOf(int pid, std::size_t mask) noexcept { return (static_cast<std::uint32_t>(pid) * 2654435761u) & mask; }
+
+#if defined(_WIN32)
+std::uint64_t ticksOf(const FILETIME& t) noexcept { return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime; }
+#endif
 
 }  // namespace
 
@@ -79,7 +92,11 @@ void ProcessSampler::sample(size_t topN, std::vector<ProcessSample>& out)
 {
     const auto now = std::chrono::steady_clock::now();
     const double elapsedSeconds = havePrevious_ ? std::chrono::duration<double>(now - previousTime_).count() : 0.0;
+#if defined(_WIN32)
+    static const long ticksPerSecond = 10000000;   // a FILETIME counts 100 ns
+#else
     static const long ticksPerSecond = sysconf(_SC_CLK_TCK);
+#endif
 
     candidates_.clear();
     if (candidates_.capacity() < 2048)
@@ -128,7 +145,30 @@ void ProcessSampler::sample(size_t topN, std::vector<ProcessSample>& out)
         c.name[kept] = '\0';
         candidates_.push_back(c);
     };
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    // The processes of a snapshot, and the times of those that this user may open. (Process id 0 is the idle process.)
+    (void)path;
+    const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry;
+        entry.dwSize = sizeof entry;
+        for (BOOL more = ::Process32FirstW(snapshot, &entry); more; more = ::Process32NextW(snapshot, &entry)) {
+            const int pid = static_cast<int>(entry.th32ProcessID);
+            if (pid <= 0)
+                continue;
+            const HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+            if (!process)
+                continue;
+            FILETIME created, exited, kernel, user;
+            if (::GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+                const int bytes = ::WideCharToMultiByte(CP_UTF8, 0, entry.szExeFile, -1, buffer, sizeof buffer, nullptr, nullptr);
+                note(pid, ticksOf(kernel) + ticksOf(user), buffer, bytes > 0 ? static_cast<std::size_t>(bytes - 1) : 0);
+            }
+            ::CloseHandle(process);
+        }
+        ::CloseHandle(snapshot);
+    }
+#elif defined(__APPLE__)
     // macOS has no /proc: libproc lists the processes and gives the times of those that this user may read.
     static const mach_timebase_info_data_t timebase = [] {
         mach_timebase_info_data_t info;
@@ -203,7 +243,15 @@ void ProcessSampler::sample(size_t topN, std::vector<ProcessSample>& out)
         p.name.assign(candidates_[k].name);
         p.cpuPercent = candidates_[k].cpuPercent;
         // Resident size is read only for the processes that are reported.
-#if defined(__APPLE__)
+#if defined(_WIN32)
+        PROCESS_MEMORY_COUNTERS memory{};
+        const HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(p.pid));
+        p.memoryMb = process && ::K32GetProcessMemoryInfo(process, &memory, sizeof memory)
+                         ? static_cast<double>(memory.WorkingSetSize) / (1024.0 * 1024.0)
+                         : 0.0;
+        if (process)
+            ::CloseHandle(process);
+#elif defined(__APPLE__)
         rusage_info_v2 usage;
         p.memoryMb = proc_pid_rusage(p.pid, RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t*>(&usage)) == 0
                          ? static_cast<double>(usage.ri_resident_size) / (1024.0 * 1024.0)

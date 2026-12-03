@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cstring>
 
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 
 #include "hw/log.hpp"
 
@@ -18,18 +20,21 @@ constexpr int kNvmlSuccess = 0;
 constexpr unsigned int kNvmlTemperatureGpu = 0;  // NVML_TEMPERATURE_GPU
 constexpr unsigned int kNvmlClockSm = 1;         // NVML_CLOCK_SM
 
+#if !defined(_WIN32)  // the providers stay Linux only
 template <typename Fn>
 bool loadSymbol(void* handle, const char* symbolName, Fn& out)
 {
     out = reinterpret_cast<Fn>(dlsym(handle, symbolName));
     return out != nullptr;
 }
+#endif
 
 }  // namespace
 
 NvmlApi loadNvmlApi()
 {
     NvmlApi api;
+#if !defined(_WIN32)
     void* handle = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!handle)
         return api;  // no NVIDIA driver/NVML on this machine (e.g. Jetson) -- not an error
@@ -51,13 +56,16 @@ NvmlApi loadNvmlApi()
     }
 
     api.dlHandle = handle;
+#endif
     return api;
 }
 
 void unloadNvmlApi(NvmlApi& api)
 {
+#if !defined(_WIN32)
     if (api.dlHandle)
         dlclose(api.dlHandle);
+#endif
     api = NvmlApi{};
 }
 

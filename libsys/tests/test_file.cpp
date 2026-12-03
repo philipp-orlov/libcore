@@ -3,9 +3,13 @@
 
 // The file layer a store stands on: open, positional I/O, resize, sync, mappings, and the way
 // failures are reported.
-#ifndef _WIN32
+#if defined(_WIN32)
+#include <process.h>
+#define getpid _getpid
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +23,15 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+fs::path scratch(const char* name) {
+    const fs::path dir = fs::temp_directory_path() / ("core-sys-file-" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    return dir / name;
+}
+}  // namespace
+
+#if !defined(_WIN32)  // Windows does not sync a directory: there is no failure of that to inject
 // The test binary is linked with --wrap=fsync: while g_failDirectorySync is set, an fsync of a directory fails.
 // The linker of macOS has no --wrap: there the program's own fsync stands in front of the system's.
 #if defined(__APPLE__)
@@ -40,18 +53,12 @@ extern "C" int __wrap_fsync(int fd) {
     }
     return __real_fsync(fd);
 }
-
-namespace {
-fs::path scratch(const char* name) {
-    const fs::path dir = fs::temp_directory_path() / ("core-sys-file-" + std::to_string(::getpid()));
-    fs::create_directories(dir);
-    return dir / name;
-}
-}  // namespace
+#endif
 
 TEST(readWriteResizeSyncRoundTrip) {
     const fs::path p = scratch("rw");
     fs::remove(p);
+    {
     sys::File f(sys::openFile(p, false, true, false));
     const std::string data = "hello, positional world";
     sys::writeAt(f, 100, data.data(), data.size());
@@ -62,6 +69,7 @@ TEST(readWriteResizeSyncRoundTrip) {
     CHECK(back == data);
     sys::resizeFile(f, 4096);
     CHECK(sys::fileSize(f) == 4096);
+    }
     fs::remove(p);
 }
 
@@ -96,22 +104,30 @@ TEST(replaceFileWithoutReplaceRefusesAnExistingTarget) {
 TEST(reservedMappingExtendsInPlace) {
     const fs::path p = scratch("map");
     fs::remove(p);
+    {
     sys::File f(sys::openFile(p, false, true, false));
     const std::size_t page = sys::systemPageSize();
     sys::resizeFile(f, page);
     sys::Mapping m = sys::mapFileReserved(f, page, page * 16, true);
     std::byte* mapped = m.base;
     std::memset(m.base, 7, page);
+#if defined(_WIN32)  // no reservation there: extendMapping says no, and the caller maps again
+    CHECK(!sys::extendMapping(f, m, page * 4, true));
+    CHECK(m.base == mapped);
+#else
     sys::resizeFile(f, page * 4);
     CHECK(sys::extendMapping(f, m, page * 4, true));
     CHECK(m.base == mapped);
     CHECK(m.size == page * 4);
+#endif
     CHECK(static_cast<unsigned char>(m.base[page - 1]) == 7);
     sys::flushRange(f, m, 0, page);
     sys::unmap(m);
+    }
     fs::remove(p);
 }
 
+#if !defined(_WIN32)
 TEST(aFailedDirectorySyncLeavesNoFileForARetryToSkipTheSync) {
     const fs::path p = scratch("dirsync");
     fs::remove(p);
@@ -129,6 +145,7 @@ TEST(aFailedDirectorySyncLeavesNoFileForARetryToSkipTheSync) {
     CHECK(fs::exists(p));
     fs::remove(p);
 }
+#endif
 
 TEST(creatingAFileSyncsItsDirectoryOnceAndOpeningDoesNot) {
     // A new name is durable only once its directory is; opening an existing file changes no name.
@@ -138,6 +155,5 @@ TEST(creatingAFileSyncsItsDirectoryOnceAndOpeningDoesNot) {
     { sys::File f(sys::openFile(p, false, true, false)); CHECK(fs::exists(p)); }
     fs::remove(p);
 }
-#endif
 
 int main() { return tst::runAll("file"); }
