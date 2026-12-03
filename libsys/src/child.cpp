@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -256,8 +257,8 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         ::pthread_sigmask(SIG_SETMASK, &savedMask, nullptr);
 #elif defined(__APPLE__)
     // posix_spawn where it can do the work: macOS starts a process faster with it than with fork and exec. It cannot
-    // set the user or the group.
-    const bool viaSpawn = options.uid < 0 && options.gid < 0;
+    // set the user or the group, or give the session its terminal.
+    const bool viaSpawn = options.uid < 0 && options.gid < 0 && !options.controllingTty;
     pid_t spawned = -1;
     if (viaSpawn) {
         if (int e = spawnDirect(options, program.c_str(), argv.data(), envp.data(), pipes, devNull, spawned)) {
@@ -313,6 +314,8 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         ::sigprocmask(SIG_SETMASK, &none, nullptr);
         if (options.detached)
             ::setsid();
+        if (options.controllingTty)
+            ::ioctl(0, TIOCSCTTY, 0);
         if (options.gid >= 0 && ::setgid(gid_t(options.gid)) != 0)
             childFail(report[1], errno);
         if (options.uid >= 0 && ::setuid(uid_t(options.uid)) != 0)
