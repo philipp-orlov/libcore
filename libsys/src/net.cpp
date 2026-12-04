@@ -5,7 +5,9 @@
 
 #include <cstddef>
 #include <cstring>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <afunix.h>
+#else
 #include <netdb.h>
 #include <sys/un.h>
 #endif
@@ -19,10 +21,14 @@ bool resolveListenAddress(const std::string& hostText, uint16_t port, ListenAddr
         host = host.substr(1, host.size() - 2);
 
     out = ListenAddress{};
-#ifndef _WIN32
-    if (!host.empty() && (host[0] == '/' || host.rfind("unix:", 0) == 0)) {
-        // A unix domain socket's path.
-        const std::string path = host[0] == '/' ? host : host.substr(5);
+    // A unix domain socket's path. (Windows has them since Windows 10 1803; there a path also starts with a drive.)
+    bool isPath = !host.empty() && (host[0] == '/' || host.rfind("unix:", 0) == 0);
+#ifdef _WIN32
+    isPath = isPath || (host.size() > 2 && host[1] == ':' && (host[2] == '\\' || host[2] == '/') &&
+                        ((host[0] | 0x20) >= 'a' && (host[0] | 0x20) <= 'z'));
+#endif
+    if (isPath) {
+        const std::string path = host.rfind("unix:", 0) == 0 ? host.substr(5) : host;
         sockaddr_un address{};
         if (path.empty() || path.size() >= sizeof(address.sun_path))
             return false;
@@ -33,7 +39,6 @@ bool resolveListenAddress(const std::string& hostText, uint16_t port, ListenAddr
         out.family = AF_UNIX;
         return true;
     }
-#endif
     if (host.empty() || host == "0.0.0.0" || host == "*") {
         sockaddr_in address{};
         address.sin_family = AF_INET;

@@ -109,17 +109,22 @@ void TcpConnect::start(const sockaddr_storage& address, socklen_t length, std::c
                 st->finish(error);
         });
     };
-    s->fd = WSASocketW(address.ss_family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    // A unix domain socket (Windows 10 1803 and later) has no TCP: protocol 0, and no TCP_NODELAY.
+    const bool local = address.ss_family == AF_UNIX;
+    s->fd = WSASocketW(address.ss_family, SOCK_STREAM, local ? 0 : IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     if (s->fd == INVALID_SOCKET) {
         later(sys::errnoOfWin32(WSAGetLastError()));
         return;
     }
     const BOOL one = TRUE;
-    setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
-    // ConnectEx wants a bound socket: any address of the family, a port of the system's choice.
+    if (!local)
+        setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+    // ConnectEx wants a bound socket: any address of the family, a port of the system's choice (for a unix domain
+    // socket, no name).
     sockaddr_storage any{};
     any.ss_family = address.ss_family;
-    const int anyLength = address.ss_family == AF_INET6 ? int(sizeof(sockaddr_in6)) : int(sizeof(sockaddr_in));
+    const int anyLength = local ? int(sizeof(ADDRESS_FAMILY))
+                          : address.ss_family == AF_INET6 ? int(sizeof(sockaddr_in6)) : int(sizeof(sockaddr_in));
     LPFN_CONNECTEX fn = connectEx(s->fd);
     if (!fn || ::bind(s->fd, reinterpret_cast<const sockaddr*>(&any), anyLength) != 0) {
         later(sys::errnoOfWin32(WSAGetLastError()));

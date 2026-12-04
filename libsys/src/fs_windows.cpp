@@ -24,7 +24,7 @@ namespace fs {
 namespace {
 
 constexpr std::uint64_t kTypeMask = 0170000, kFile = 0100000, kDirectory = 0040000, kSymlink = 0120000, kFifo = 0010000,
-                        kChar = 0020000;
+                        kChar = 0020000, kSocket = 0140000;
 /// The open flag Node gives O_SYNC on Windows (UV_FS_O_SYNC).
 constexpr int kSync = 0x08000000;
 
@@ -97,11 +97,15 @@ int statHandle(HANDLE h, Stat& out, bool asLink) noexcept
     out.nlink = info.nNumberOfLinks;
     out.size = (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
     std::uint64_t type = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? kDirectory : kFile;
-    if (asLink && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
         FILE_ATTRIBUTE_TAG_INFO tag;
-        if (::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag) && isLinkTag(tag.ReparseTag)) {
-            type = kSymlink;
-            out.size = 0;
+        if (::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag)) {
+            if (tag.ReparseTag == IO_REPARSE_TAG_AF_UNIX) {
+                type = kSocket;  // a unix domain socket's file
+            } else if (asLink && isLinkTag(tag.ReparseTag)) {
+                type = kSymlink;
+                out.size = 0;
+            }
         }
     }
     out.mode = modeOf(info.dwFileAttributes, type);
@@ -229,7 +233,11 @@ bool Stat::isSymlink() const noexcept { return (mode & kTypeMask) == kSymlink; }
 
 int stat(const char* path, Stat& out, bool followLinks) noexcept
 {
-    Handle f{openForInfo(wide(path), FILE_READ_ATTRIBUTES, followLinks)};
+    const std::wstring w = wide(path);
+    Handle f{openForInfo(w, FILE_READ_ATTRIBUTES, followLinks)};
+    // A unix domain socket's file is a reparse point that cannot be followed: it is asked about as it is, as libuv does.
+    if (f.h == INVALID_HANDLE_VALUE && followLinks && ::GetLastError() == ERROR_CANT_ACCESS_FILE)
+        f.h = openForInfo(w, FILE_READ_ATTRIBUTES, false);
     if (f.h == INVALID_HANDLE_VALUE)
         return lastError();
     return statHandle(f.h, out, !followLinks);

@@ -710,7 +710,7 @@ struct TcpListener::Impl : IocpHandler, std::enable_shared_from_this<TcpListener
     std::shared_ptr<Impl> acceptSelf;  // held while an AcceptEx is pending
     bool retryArmed = false;           // a timer will call armAccept() again
 
-    static constexpr size_t kAddrLen = sizeof(sockaddr_in6) + 16;
+    static constexpr size_t kAddrLen = sizeof(sockaddr_storage) + 16;  // a sockaddr_un too
 
     explicit Impl(IoLoop& l) : loop(l), acceptAddrBuf(kAddrLen * 2)
     {
@@ -812,7 +812,9 @@ TcpListener::TcpListener(IoLoop& loop, const std::string& host, uint16_t port, b
     // other -- and which of them then gets a connection is unspecified. So it is set only for a caller that asked to
     // share the port. Everyone else gets the opposite: an exclusive bind, which fails when the port is taken (and
     // which nobody can bind over later).
-    if (reusePort) {
+    // (A unix domain socket's path is its own: with SO_EXCLUSIVEADDRUSE its bind fails, WSAEOPNOTSUPP.)
+    if (address.family == AF_UNIX) {
+    } else if (reusePort) {
         setReuseAddr(impl_->fd);
     } else {
         const BOOL exclusive = TRUE;
@@ -869,6 +871,8 @@ uint16_t TcpListener::localPort() const
         return 0;
     if (address.ss_family == AF_INET6)
         return ntohs(reinterpret_cast<const sockaddr_in6*>(&address)->sin6_port);
+    if (address.ss_family != AF_INET)
+        return 0;  // a unix domain socket has no port
     return ntohs(reinterpret_cast<const sockaddr_in*>(&address)->sin_port);
 }
 
