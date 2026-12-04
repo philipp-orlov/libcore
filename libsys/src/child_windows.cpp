@@ -308,7 +308,8 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
             closeHandle(childEnd[i]);
         }
     };
-    for (int i = 0; i < 3; ++i) {
+    const bool console = options.pseudoConsole != nullptr;
+    for (int i = 0; i < 3 && !console; ++i) {
         switch (options.stdio[i]) {
             case SpawnOptions::Stdio::Pipe:
                 if (int e = makePipe(i != 0, parentEnd[i], childEnd[i])) {
@@ -329,7 +330,7 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         }
     }
 
-    if (options.mergeStderr) {
+    if (options.mergeStderr && !console) {
         closeHandle(parentEnd[2]);
         closeHandle(childEnd[2]);
         childEnd[2] = inheritable(childEnd[1]);
@@ -342,19 +343,24 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         if (h && h != INVALID_HANDLE_VALUE && std::find(inheritList, inheritList + inheritCount, h) == inheritList + inheritCount)
             inheritList[inheritCount++] = h;
     SIZE_T attributeBytes = 0;
-    ::InitializeProcThreadAttributeList(nullptr, 2, 0, &attributeBytes);
+    ::InitializeProcThreadAttributeList(nullptr, 3, 0, &attributeBytes);
     std::vector<unsigned char> attributeStorage(attributeBytes);
     auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
-    ::InitializeProcThreadAttributeList(attributes, 2, 0, &attributeBytes);
+    ::InitializeProcThreadAttributeList(attributes, 3, 0, &attributeBytes);
     HANDLE job = options.job;
     if (job)
         ::UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr);
     if (inheritCount)
         ::UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritList, inheritCount * sizeof(HANDLE),
                                     nullptr, nullptr);
+    if (console)
+        ::UpdateProcThreadAttribute(attributes, 0, 0x00020016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */, options.pseudoConsole,
+                                    sizeof(void*), nullptr, nullptr);
 
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof si;
+    // (On a pseudo console the three handles are null: the child opens the console's. Without the flag it would take
+    // the parent's, when they are not a console.)
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = childEnd[0];
     si.StartupInfo.hStdOutput = childEnd[1];
@@ -364,7 +370,7 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
     const std::wstring env = environmentBlock(options.env, options.inheritEnv);
     const std::wstring cwd = wide(options.cwd);
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-    if (options.detached)
+    if (options.detached && !console)
         flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     PROCESS_INFORMATION pi{};
     const BOOL ok = ::CreateProcessW(applicationToRun.c_str(), line.data(), nullptr, nullptr, inheritCount ? TRUE : FALSE,
