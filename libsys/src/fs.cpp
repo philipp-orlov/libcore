@@ -511,6 +511,48 @@ const char* errorName(int error) noexcept
         E(ECONNREFUSED) E(EHOSTUNREACH) E(EALREADY) E(EINPROGRESS) E(ENOTSOCK) E(EDESTADDRREQ) E(EMSGSIZE)
         E(EPROTOTYPE) E(ENOPROTOOPT) E(EPROTONOSUPPORT) E(EAFNOSUPPORT) E(ECANCELED) E(EOVERFLOW) E(EILSEQ)
 #undef E
+#define E(x) \
+    case x: return #x;
+#ifdef EBADMSG
+        E(EBADMSG)
+#endif
+#ifdef EDQUOT
+        E(EDQUOT)
+#endif
+#ifdef EIDRM
+        E(EIDRM)
+#endif
+#ifdef EMULTIHOP
+        E(EMULTIHOP)
+#endif
+#ifdef ENETRESET
+        E(ENETRESET)
+#endif
+#ifdef ENODATA
+        E(ENODATA)
+#endif
+#ifdef ENOLINK
+        E(ENOLINK)
+#endif
+#ifdef ENOMSG
+        E(ENOMSG)
+#endif
+#ifdef ENOSR
+        E(ENOSR)
+#endif
+#ifdef ENOSTR
+        E(ENOSTR)
+#endif
+#ifdef EPROTO
+        E(EPROTO)
+#endif
+#ifdef ESTALE
+        E(ESTALE)
+#endif
+#ifdef ETIME
+        E(ETIME)
+#endif
+#undef E
 #if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
         case EOPNOTSUPP: return "EOPNOTSUPP";
 #endif
