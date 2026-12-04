@@ -36,6 +36,8 @@ struct SpawnOptions
     std::string cwd;  ///< empty: the parent's
     Stdio stdio[3] = {Stdio::Inherit, Stdio::Inherit, Stdio::Inherit};
     int stdioFd[3] = {-1, -1, -1};
+    /// POSIX: descriptors that the child gets as 3, 4 and up, in this order (8 at most).
+    std::vector<int> extraFds;
     bool detached = false;  ///< a new session (setsid): the child outlives a terminal's hangup of the parent
     bool controllingTty = false;  ///< POSIX, with `detached`: the terminal on the child's stdin controls its session
     bool verbatimArguments = false;  ///< Windows: the arguments joined by spaces as they are, not quoted (cmd.exe /s /c)

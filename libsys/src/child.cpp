@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -243,6 +244,18 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         cleanup();
         return e;
     }
+    // The child's descriptors from 3 up are taken by `extraFds`: the report pipe stays above them.
+    const int extraCount = int(std::min<std::size_t>(options.extraFds.size(), 8));
+    if (report[1] < 3 + extraCount) {
+        const int moved = ::fcntl(report[1], F_DUPFD_CLOEXEC, 3 + extraCount);
+        if (moved < 0) {
+            const int e = errno;
+            cleanup();
+            return e;
+        }
+        ::close(report[1]);
+        report[1] = moved;
+    }
 
 #if defined(__linux__)
     // vfork, as glibc's posix_spawn: the child shares the parent's memory until it calls exec, so no page tables are
@@ -257,8 +270,8 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
         ::pthread_sigmask(SIG_SETMASK, &savedMask, nullptr);
 #elif defined(__APPLE__)
     // posix_spawn where it can do the work: macOS starts a process faster with it than with fork and exec. It cannot
-    // set the user or the group, or give the session its terminal.
-    const bool viaSpawn = options.uid < 0 && options.gid < 0 && !options.controllingTty;
+    // set the user or the group, give the session its terminal, or place descriptors above 2.
+    const bool viaSpawn = options.uid < 0 && options.gid < 0 && !options.controllingTty && options.extraFds.empty();
     pid_t spawned = -1;
     if (viaSpawn) {
         if (int e = spawnDirect(options, program.c_str(), argv.data(), envp.data(), pipes, devNull, spawned)) {
@@ -301,6 +314,25 @@ int spawnChild(const SpawnOptions& options, SpawnResult& out)
                 if (flags >= 0)
                     ::fcntl(i, F_SETFD, flags & ~FD_CLOEXEC);
             } else if (target[i] >= 0 && ::dup2(target[i], i) < 0) {
+                childFail(report[1], errno);
+            }
+        }
+        // Descriptors 3 and up. A source inside that range would be overwritten by an earlier dup2: it moves above first.
+        int extra[8];
+        for (int i = 0; i < extraCount; ++i) {
+            extra[i] = options.extraFds[std::size_t(i)];
+            if (extra[i] != 3 + i && extra[i] < 3 + extraCount) {
+                extra[i] = ::fcntl(extra[i], F_DUPFD_CLOEXEC, 3 + extraCount);
+                if (extra[i] < 0)
+                    childFail(report[1], errno);
+            }
+        }
+        for (int i = 0; i < extraCount; ++i) {
+            if (extra[i] == 3 + i) {
+                const int flags = ::fcntl(extra[i], F_GETFD);
+                if (flags >= 0)
+                    ::fcntl(extra[i], F_SETFD, flags & ~FD_CLOEXEC);
+            } else if (::dup2(extra[i], 3 + i) < 0) {
                 childFail(report[1], errno);
             }
         }
