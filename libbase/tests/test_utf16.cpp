@@ -39,8 +39,20 @@ TEST(aLoneSurrogateSurvivesARoundTrip) {
 TEST(badBytesDecodeToTheReplacementCharacter) {
     CHECK(toUtf16("\x80z") == std::u16string(u"�z"));
     CHECK(toUtf16("\xFFz") == std::u16string(u"�z"));
-    CHECK(toUtf16("a\xE2\x82").size() == 3);  // a truncated sequence costs its lead byte, not the rest
+    CHECK(toUtf16("a\xE2\x82") == std::u16string(u"a�"));  // a truncated sequence: one U+FFFD, as TextDecoder gives
     CHECK(toUtf16("\xC3") == std::u16string(u"�"));
+}
+
+TEST(aBrokenSequenceKeepsTheTextAfterIt) {
+    CHECK(toUtf16("\xC3 x") == std::u16string(u"� x"));           // not a continuation byte: read on its own
+    CHECK(toUtf16("\xE2\x82 cut") == std::u16string(u"� cut"));   // cut short: one U+FFFD for what was there
+    CHECK(toUtf16("\xF0\x9F\x98z") == std::u16string(u"�z"));
+    CHECK(toUtf16("\xC0\x80") == std::u16string(u"��"));          // overlong
+    CHECK(toUtf16("\xE0\x80\x80") == std::u16string(u"���"));
+    CHECK(toUtf16("\xF4\x90\x80\x80") == std::u16string(u"����"));  // past U+10FFFF
+    CHECK(toUtf16("\xF5\x80") == std::u16string(u"��"));
+    CHECK(toUtf16("\xF4\x8F\xBF\xBF") == std::u16string(u"\U0010FFFF"));
+    CHECK(toUtf16("\xE0\xA0\x80") == std::u16string(u"\u0800"));
 }
 
 TEST(codePointsAndSurrogatesConvertBothWays) {

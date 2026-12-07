@@ -95,30 +95,44 @@ void appendUtf16FromUtf8(std::string_view in, Out& out) {
             i = end;
             continue;
         }
+        // A sequence: its lead byte tells how many bytes follow and the range the first of them may take (no overlong
+        // form, nothing past U+10FFFF). A byte that does not fit ends it as one U+FFFD and is read again on its own, so
+        // a broken sequence never swallows the ASCII after it. (An encoded surrogate, ED A0..BF, is let through: a lone
+        // surrogate of a JavaScript string comes back as it went out.)
         const auto c = static_cast<std::uint8_t>(in[i]);
-        std::uint32_t cp = c;
+        std::uint32_t cp = 0;
         std::size_t extra = 0;
-        if (c >= 0xF8) {
-            cp = kReplacementChar;  // not a lead byte
-        } else if (c >= 0xF0) {
-            cp = c & 0x07u;
-            extra = 3;
-        } else if (c >= 0xE0) {
-            cp = c & 0x0Fu;
-            extra = 2;
-        } else if (c >= 0xC0) {
+        std::uint8_t lower = 0x80, upper = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) {
             cp = c & 0x1Fu;
             extra = 1;
-        } else if (c >= 0x80) {
-            cp = kReplacementChar;  // a stray continuation byte
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            cp = c & 0x0Fu;
+            extra = 2;
+            if (c == 0xE0)
+                lower = 0xA0;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            cp = c & 0x07u;
+            extra = 3;
+            if (c == 0xF0)
+                lower = 0x90;
+            else if (c == 0xF4)
+                upper = 0x8F;
         }
-        if (i + extra >= in.size()) {  // a truncated sequence swallows nothing but its lead byte
-            extra = 0;
-            cp = kReplacementChar;
+        std::size_t k = 1;
+        for (; k <= extra; ++k) {
+            if (i + k >= in.size())
+                break;
+            const auto b = static_cast<std::uint8_t>(in[i + k]);
+            if (b < lower || b > upper)
+                break;
+            cp = (cp << 6) | (b & 0x3Fu);
+            lower = 0x80;
+            upper = 0xBF;
         }
-        for (std::size_t k = 1; k <= extra; ++k)
-            cp = (cp << 6) | (static_cast<std::uint8_t>(in[i + k]) & 0x3Fu);
-        i += extra + 1;
+        if (extra == 0 || k <= extra)
+            cp = kReplacementChar;  // a stray continuation byte, a byte that leads nothing, or a sequence cut short
+        i += k;
         appendCodePointUtf16(out, cp);
     }
 }
