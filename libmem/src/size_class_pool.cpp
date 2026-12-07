@@ -4,6 +4,9 @@
 #include "mem/size_class_pool.hpp"
 
 #include <cstring>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <new>
 
 #include "base/status.hpp"
@@ -545,6 +548,88 @@ void SizeClassPool::release(Block block) noexcept {
         static_cast<SlabPool*>(smallStorage_)[cls].release(block.data);
     else
         releaseLarge(block);
+}
+
+SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes) noexcept {
+    if (!block.data || minBytes == 0)
+        return {};
+    const std::size_t from = table_.classOf(block.capacity), to = table_.classOf(minBytes);
+    if (from == ClassTable::npos || to == ClassTable::npos || table_.bytesOf(from) != block.capacity)
+        return {};
+    if (from == to)
+        return block;
+#if defined(__linux__)
+    if (from < firstLargeClass_ || to < firstLargeClass_)
+        return {};
+    const std::size_t k = stripeOf(block.data);
+    if (k == kNone)
+        return {};
+    LargeStripe& st = stripes_[k];
+    const std::size_t capacity = table_.bytesOf(to), newBytes = sys::roundUpToPage(capacity);
+    LargeEntry e;
+    {
+        // Out of the table while the pages move (no lock is held across a syscall); nobody else may touch a block in use.
+        std::lock_guard<std::mutex> g(st.mu);
+        const std::size_t i = findLarge(st, block.data);
+        if (i == kNone || !st.entries[i].inUse || st.entries[i].cls != from)
+            return {};
+        e = st.entries[i];
+        eraseLarge(st, i);
+    }
+    const std::size_t oldBytes = e.bytes;
+    bool ok = true;
+    void* moved = e.ptr;
+    if (newBytes > oldBytes) {
+        const std::uint64_t before = mapped_.fetch_add(newBytes - oldBytes, std::memory_order_relaxed);
+        if (sealed_.load(std::memory_order_acquire) || (options_.maxBytes != 0 && before + newBytes - oldBytes > options_.maxBytes)) {
+            mapped_.fetch_sub(newBytes - oldBytes, std::memory_order_relaxed);
+            ok = false;
+        }
+    }
+    if (ok && newBytes != oldBytes) {
+        void* q = ::mremap(e.ptr, oldBytes, newBytes, 0);   // in place first: no new address to record
+        if (q == MAP_FAILED && newBytes > oldBytes) {
+            // Elsewhere: a place reserved first, recorded as this stripe's, then the pages moved onto it, so that a
+            // failure at any step leaves the block where it was.
+            const sys::VmRegion r = sys::tryVmMap(newBytes);
+            q = MAP_FAILED;
+            if (r.base) {
+                if (radixCovers(r.base))
+                    setOwner(r.base, k);
+                if (stripeOf(r.base) == k)
+                    q = ::mremap(e.ptr, oldBytes, newBytes, MREMAP_MAYMOVE | MREMAP_FIXED, r.base);
+                if (q == MAP_FAILED) {
+                    if (radixCovers(r.base) && stripeOf(r.base) == k)
+                        setOwner(r.base, kNone);
+                    sys::vmUnmap(r);
+                }
+            }
+        }
+        if (q == MAP_FAILED) {
+            if (newBytes > oldBytes)
+                mapped_.fetch_sub(newBytes - oldBytes, std::memory_order_relaxed);
+            ok = false;
+        } else {
+            moved = q;
+            if (newBytes < oldBytes)
+                mapped_.fetch_sub(oldBytes - newBytes, std::memory_order_relaxed);
+            counters_.mappedBytes.fetch_add(newBytes - oldBytes, std::memory_order_relaxed);   // (modular: a shrink subtracts)
+            if (options_.hugeLargeBytes != 0 && newBytes >= options_.hugeLargeBytes)
+                sys::vmAdviseHuge(q, newBytes);
+        }
+    }
+    std::lock_guard<std::mutex> g(st.mu);
+    if (ok) {
+        e.ptr = moved;
+        e.bytes = newBytes;
+        e.cls = to;
+    }
+    insertLarge(st, e);   // (as it was, when it could not be done)
+    setOwner(e.ptr, k);   // `eraseLarge` let go of the address; its leaf is there, so this cannot fail
+    return ok ? Block{moved, capacity} : Block{};
+#else
+    return {};
+#endif
 }
 
 void SizeClassPool::prewarm(std::size_t cls, std::size_t blocks) noexcept {

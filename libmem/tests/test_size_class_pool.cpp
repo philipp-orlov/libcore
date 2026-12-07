@@ -87,6 +87,46 @@ TEST(largeBlocksAreReusedNotRemapped) {
     pool.release(b);
 }
 
+TEST(largeBlocksResizeWithoutACopy) {
+    g_misuse = 0;
+    SizeClassPool pool(opts());
+    // The same class: the same block.
+    auto a = pool.acquire(600 << 10);
+    auto same = pool.tryResize(a, 700 << 10);
+    CHECK(same.data == a.data && same.capacity == a.capacity);
+    // Grown across classes, again and again: the bytes come along.
+    auto* p = static_cast<unsigned char*>(a.data);
+    for (std::size_t i = 0; i < (600u << 10); ++i)
+        p[i] = static_cast<unsigned char>(i * 7);
+    SizeClassPool::Block b = a;
+    for (std::size_t want = 2u << 20; want <= (8u << 20); want *= 2) {
+        // Something mapped right after the block, so that the pages must move now and then.
+        auto blocker = pool.acquire(64 << 10);
+        const SizeClassPool::Block grown = pool.tryResize(b, want);
+        CHECK(grown.data != nullptr);
+        CHECK(grown.capacity >= want);
+        b = grown;
+        pool.release(blocker);
+    }
+    p = static_cast<unsigned char*>(b.data);
+    bool kept = true;
+    for (std::size_t i = 0; i < (600u << 10); ++i)
+        kept = kept && p[i] == static_cast<unsigned char>(i * 7);
+    CHECK(kept);
+    std::memset(b.data, 1, b.capacity);   // every page of it is the caller's
+    // Shrunk: in place, and what is left is kept.
+    const SizeClassPool::Block small = pool.tryResize(b, 1 << 20);
+    CHECK(small.data == b.data);
+    CHECK_EQ(small.capacity, std::size_t(1) << 20);
+    CHECK_EQ(static_cast<unsigned char*>(small.data)[(1 << 20) - 1], 1);
+    pool.release(small);
+    // A small class is not resized this way; the block stays the caller's.
+    auto c = pool.acquire(1024);
+    CHECK(pool.tryResize(c, 64 << 10).data == nullptr);
+    pool.release(c);
+    CHECK_EQ(g_misuse.load(), 0);
+}
+
 TEST(retentionCapUnmapsTheExcess) {
     PoolOptions o = opts();
     o.retainLargeBytes = 4 << 20;
