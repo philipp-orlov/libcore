@@ -460,8 +460,10 @@ void SizeClassPool::ageIdle(std::uint64_t nowNs) noexcept {
 void SizeClassPool::trim() noexcept {
     ageIdle(~std::uint64_t{0});
     auto* arr = static_cast<SlabPool*>(smallStorage_);
-    for (std::size_t c = 0; c < smallCount_; ++c)
+    for (std::size_t c = 0; c < smallCount_; ++c) {
         arr[c].trimFree();
+        arr[c].trimPages();
+    }
 }
 
 void SizeClassPool::releaseIdleLarge() noexcept {

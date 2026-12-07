@@ -322,3 +322,96 @@ TEST(producerAndConsumerOnDifferentThreadsDoNotGrowThePool) {
 }
 
 int main() { return tst::runAll("slab_pool"); }
+
+TEST(trimPagesGivesBackPagesOfFreeBlocksAndServesThemAgain) {
+    const int misuseBefore = g_misuse.load();
+    SlabPoolOptions o = opts(128);
+    o.maxSlabs = 256;
+    SlabPool pool(o);
+    std::vector<unsigned char*> blocks;
+    for (int i = 0; i < 40000; ++i) {
+        auto* p = static_cast<unsigned char*>(pool.tryAcquire());
+        CHECK(p != nullptr);
+        std::memset(p, i & 0xFF, 128);
+        blocks.push_back(p);
+    }
+    // Every 97th stays in use: the pages that hold one keep their bytes.
+    std::vector<std::pair<unsigned char*, int>> kept;
+    for (int i = 0; i < 40000; ++i) {
+        if (i % 97 == 0)
+            kept.push_back({blocks[i], i & 0xFF});
+        else
+            CHECK(pool.release(blocks[i]));
+    }
+    const std::size_t given = pool.trimPages();
+    CHECK(given > (2u << 20));   // most of the ~5 MiB of free blocks are on pages with nothing in use
+    CHECK_EQ(pool.trimPages(), 0u);   // nothing came back since
+    for (const auto& k : kept)
+        for (int j = 0; j < 128; ++j)
+            CHECK_EQ(int(k.first[j]), k.second);
+    // All of them are handed out again, each once, before a slab is mapped.
+    const auto maps = pool.stats().mapCalls;
+    std::set<void*> seen;
+    for (const auto& k : kept)
+        seen.insert(k.first);
+    for (int i = 0; i < 40000 - int(kept.size()); ++i) {
+        auto* p = static_cast<unsigned char*>(pool.tryAcquire());
+        CHECK(p != nullptr);
+        CHECK(seen.insert(p).second);
+        std::memset(p, 0x5A, 128);
+    }
+    CHECK_EQ(pool.stats().mapCalls, maps);
+    CHECK_EQ(g_misuse.load(), misuseBefore);
+}
+
+TEST(trimPagesWhileOtherThreadsAllocate) {
+    const int misuseBefore = g_misuse.load();
+    SlabPoolOptions o = opts(128);
+    o.maxSlabs = 1024;
+    SlabPool pool(o);
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+        workers.emplace_back([&, t] {
+            std::vector<unsigned char*> mine;
+            unsigned seed = 12345u + unsigned(t);
+            for (int round = 0; round < 60 && !stop.load(); ++round) {
+                for (int i = 0; i < 3000; ++i) {
+                    auto* p = static_cast<unsigned char*>(pool.tryAcquire());
+                    if (!p)
+                        break;
+                    std::memset(p, t + 1, 128);
+                    mine.push_back(p);
+                }
+                for (unsigned char* p : mine)
+                    for (int j = 0; j < 128; j += 31)
+                        if (p[j] != t + 1)
+                            ++bad;
+                // Free most of them, in a scattered order.
+                std::vector<unsigned char*> left;
+                for (unsigned char* p : mine) {
+                    seed = seed * 1103515245u + 12345u;
+                    if ((seed >> 16) % 8)
+                        pool.release(p);
+                    else
+                        left.push_back(p);
+                }
+                mine.swap(left);
+            }
+            for (unsigned char* p : mine)
+                pool.release(p);
+        });
+    std::thread trimmer([&] {
+        while (!stop.load()) {
+            pool.trimPages();
+            std::this_thread::yield();
+        }
+    });
+    for (std::thread& w : workers)
+        w.join();
+    stop = true;
+    trimmer.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK_EQ(g_misuse.load(), misuseBefore);
+}

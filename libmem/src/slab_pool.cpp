@@ -43,9 +43,15 @@ struct SlabPool::Slab {
     std::uint32_t blockBytes;
     std::uint32_t blockCount;
     std::uint32_t carved;     // blocks handed out at least once; guarded by the owning shard's mutex
-    std::uint32_t pad;
+    std::uint32_t trimmed;    // blocks whose pages trimPages gave back, not on any list (trimmedMu_)
     Slab* nextReserve;
-    std::atomic<std::uint64_t> bits[1];  // allocated flags, bitmapWords entries (the header is sized for them)
+    Slab* nextTrimmed;        // the pool's slabs with trimmed blocks (trimmedMu_)
+    Slab* nextTouched;        // trimPages' own list of the slabs it trims blocks of, for the one call
+    bool onTrimmedList;
+    bool touched;
+    // Three bitmaps of bitmapWords entries each (the header is sized for them): the allocated flags; trimPages' marks
+    // (scratch, trimMu_); the trimmed blocks (trimmedMu_).
+    std::atomic<std::uint64_t> bits[1];
 };
 
 // One per (thread, pool). Written only by its thread, except `dead` (pool destructor) and the list links (cacheMutex).
@@ -113,13 +119,13 @@ SlabPool::SlabPool(const SlabPoolOptions& o)
       blocksPerSlab_([&] {
           std::size_t blocks = o.slabBytes / o.blockBytes;
           for (;;) {
-              const std::size_t header = (offsetof(Slab, bits) + 8 * bitmapWordsFor(blocks) + 63) & ~std::size_t{63};
+              const std::size_t header = (offsetof(Slab, bits) + 24 * bitmapWordsFor(blocks) + 63) & ~std::size_t{63};
               if (header + blocks * o.blockBytes <= o.slabBytes)
                   return blocks;
               --blocks;
           }
       }()),
-      firstBlockOffset_((offsetof(Slab, bits) + 8 * bitmapWordsFor(blocksPerSlab_) + 63) & ~std::size_t{63}),
+      firstBlockOffset_((offsetof(Slab, bits) + 24 * bitmapWordsFor(blocksPerSlab_) + 63) & ~std::size_t{63}),
       bitmapWords_(bitmapWordsFor(blocksPerSlab_)),
       shardCount_(o.shards ? o.shards : 1),
       maxSlabs_(o.maxSlabs ? o.maxSlabs : 1),
@@ -252,6 +258,11 @@ SlabPool::Slab* SlabPool::mapSlab() noexcept {
     s->blockBytes = static_cast<std::uint32_t>(blockBytes_);
     s->blockCount = static_cast<std::uint32_t>(blocksPerSlab_);
     s->nextReserve = nullptr;
+    s->nextTrimmed = nullptr;
+    s->nextTouched = nullptr;
+    s->onTrimmedList = false;
+    s->touched = false;
+    s->trimmed = 0;
     registryInsert(s);
     slabs_.fetch_add(1, std::memory_order_relaxed);
     return s;
@@ -308,6 +319,7 @@ void SlabPool::pushToShard(void* const* blocks, std::size_t count) noexcept {
     const std::size_t room = batchRoom();
     std::lock_guard<std::mutex> g(sh.mu);
     sh.freeCount += count;
+    pushedSinceTrim_.fetch_add(count, std::memory_order_relaxed);
     while (count) {
         // The oldest holds the others: the newest come out first, the most likely to be in the cache still.
         auto* batch = static_cast<FreeBatch*>(blocks[0]);
@@ -364,6 +376,10 @@ std::size_t SlabPool::refillBatch(void** out, std::size_t want) noexcept {
     if (void* p = steal(self, true)) {
         out[0] = p;
         return 1;
+    }
+    if (trimmedHead_.load(std::memory_order_relaxed) != nullptr) {   // (a hint; takeTrimmed looks again under its lock)
+        if (const std::size_t got = takeTrimmed(out, want))
+            return got;
     }
     Slab* fresh = mapSlab();   // syscalls run with no shard lock held
     if (!fresh) {
@@ -564,6 +580,204 @@ bool SlabPool::prewarm(std::size_t blocks) noexcept {
         have += fresh->blockCount;
     }
     return true;
+}
+
+std::size_t SlabPool::takeTrimmed(void** out, std::size_t want) noexcept {
+    std::unique_lock<std::mutex> g(trimmedMu_, std::try_to_lock);
+    if (!g.owns_lock())
+        return 0;   // a trim is under way: a fresh slab, as without one
+    std::size_t n = 0;
+    while (n < want) {
+        Slab* sl = trimmedHead_.load(std::memory_order_relaxed);
+        if (!sl)
+            break;
+        std::atomic<std::uint64_t>* t = sl->bits + 2 * bitmapWords_;
+        unsigned char* const first = reinterpret_cast<unsigned char*>(sl) + firstBlockOffset_;
+        for (std::size_t w = 0; w < bitmapWords_ && n < want && sl->trimmed; ++w) {
+            std::uint64_t word = t[w].load(std::memory_order_relaxed);
+            while (word && n < want) {
+                const unsigned bit = base::countTrailingZeros(word);
+                word &= word - 1;
+                out[n++] = first + (w * 64 + bit) * blockBytes_;
+                --sl->trimmed;
+            }
+            t[w].store(word, std::memory_order_relaxed);
+        }
+        if (!sl->trimmed) {
+            trimmedHead_.store(sl->nextTrimmed, std::memory_order_relaxed);
+            sl->nextTrimmed = nullptr;
+            sl->onTrimmedList = false;
+        }
+    }
+    return n;
+}
+
+std::size_t SlabPool::trimPages() noexcept {
+    const std::size_t page = sys::pageSize();
+    // At least 1 MiB back since the last trim, and at least half as many blocks as that trim left on the lists: a trim
+    // walks the lists, so its cost is paid for by the frees that called for it.
+    const std::uint64_t pushed = pushedSinceTrim_.load(std::memory_order_relaxed);
+    if (blockBytes_ >= 2 * page || pushed * blockBytes_ < (std::size_t{1} << 20) ||
+        pushed < lastStayed_.load(std::memory_order_relaxed) / 2)
+        return 0;
+    std::unique_lock<std::mutex> one(trimMu_, std::try_to_lock);
+    if (!one.owns_lock())
+        return 0;
+    pushedSinceTrim_.store(0, std::memory_order_relaxed);
+
+    // Take every shard's list: its blocks are this call's until they go back.
+    constexpr unsigned kMaxShards = 64;
+    void* heads[kMaxShards] = {};
+    const unsigned shards = std::min(shardCount_, kMaxShards);
+    for (unsigned i = 0; i < shards; ++i) {
+        std::lock_guard<std::mutex> g(shards_[i].mu);
+        heads[i] = shards_[i].freeHead;
+        shards_[i].freeHead = nullptr;
+        shards_[i].freeCount = 0;
+    }
+    const std::size_t blocksEnd = firstBlockOffset_ + blocksPerSlab_ * blockBytes_;
+    auto slabOfBlock = [&](const void* p) { return reinterpret_cast<Slab*>(reinterpret_cast<std::uintptr_t>(p) & ~(slabBytes_ - 1)); };
+    auto indexOf = [&](const Slab* sl, const void* p) {
+        return static_cast<std::size_t>(static_cast<const unsigned char*>(p) - reinterpret_cast<const unsigned char*>(sl) - firstBlockOffset_) / blockBytes_;
+    };
+    auto test = [](const std::atomic<std::uint64_t>* m, std::size_t i) { return (m[i >> 6].load(std::memory_order_relaxed) >> (i & 63)) & 1; };
+    auto set = [](std::atomic<std::uint64_t>* m, std::size_t i) {
+        m[i >> 6].store(m[i >> 6].load(std::memory_order_relaxed) | (std::uint64_t{1} << (i & 63)), std::memory_order_relaxed);
+    };
+    auto clear = [](std::atomic<std::uint64_t>* m, std::size_t i) {
+        m[i >> 6].store(m[i >> 6].load(std::memory_order_relaxed) & ~(std::uint64_t{1} << (i & 63)), std::memory_order_relaxed);
+    };
+    // Every block of a list: a batch's items, then the batch's own block (read its `next` before it may be written).
+    auto forEach = [&](void* head, auto&& fn) {
+        for (auto* b = static_cast<FreeBatch*>(head); b;) {
+            auto* next = static_cast<FreeBatch*>(b->next);
+            const std::size_t count = b->count;
+            for (std::size_t k = 0; k < count; ++k)
+                fn(b->items[k]);
+            fn(static_cast<void*>(b));
+            b = next;
+        }
+    };
+    // The blocks over page `from` of slab `sl`, if the page is all blocks; false when it holds the header or the tail.
+    auto pageBlocks = [&](const Slab* sl, std::uintptr_t from, std::size_t* first, std::size_t* last) {
+        const auto slab = reinterpret_cast<std::uintptr_t>(sl);
+        if (from < slab + firstBlockOffset_ || from + page > slab + blocksEnd)
+            return false;
+        *first = (from - slab - firstBlockOffset_) / blockBytes_;
+        *last = (from + page - 1 - slab - firstBlockOffset_) / blockBytes_;
+        return true;
+    };
+
+    std::lock_guard<std::mutex> tg(trimmedMu_);
+    // 1. Mark every listed block (holders too: their lists are read before anything is written).
+    for (unsigned i = 0; i < shards; ++i)
+        forEach(heads[i], [&](void* p) { Slab* sl = slabOfBlock(p); set(sl->bits + bitmapWords_, indexOf(sl, p)); });
+    // 2. A block over a page whose every block is free (listed now, or trimmed before) is trimmed: it leaves the lists.
+    auto pageFree = [&](const Slab* sl, std::uintptr_t from) {
+        std::size_t first, last;
+        if (!pageBlocks(sl, from, &first, &last))
+            return false;
+        for (std::size_t j = first; j <= last; ++j)
+            if (!test(sl->bits + bitmapWords_, j) && !test(sl->bits + 2 * bitmapWords_, j))
+                return false;
+        return true;
+    };
+    auto trims = [&](const Slab* sl, const void* p) {
+        const auto at = reinterpret_cast<std::uintptr_t>(p);
+        for (std::uintptr_t from = at & ~(page - 1); from < at + blockBytes_; from += page)
+            if (pageFree(sl, from))
+                return true;
+        return false;
+    };
+    // 3. Each shard's list is made again of the blocks that stay; the others are recorded as trimmed. A new batch's block
+    //    is one that stays, and every block is visited after the batch that listed it (or as that batch's own block,
+    //    after its items), so nothing is written over that is still to be read. Marks of the blocks that stay go.
+    Slab* touched = nullptr;   // slabs with blocks trimmed now (nextTouched)
+    const std::size_t room = batchRoom();
+    std::size_t stayed[kMaxShards] = {};
+    void* rebuilt[kMaxShards] = {};
+    for (unsigned i = 0; i < shards; ++i) {
+        FreeBatch* cur = nullptr;
+        forEach(heads[i], [&](void* p) {
+            Slab* sl = slabOfBlock(p);
+            const std::size_t idx = indexOf(sl, p);
+            if (trims(sl, p)) {
+                set(sl->bits + 2 * bitmapWords_, idx);   // (its mark stays: step 4 looks for it)
+                ++sl->trimmed;
+                if (!sl->touched) {
+                    sl->touched = true;
+                    sl->nextTouched = touched;
+                    touched = sl;
+                }
+                return;
+            }
+            clear(sl->bits + bitmapWords_, idx);
+            ++stayed[i];
+            if (cur && cur->count < room) {
+                cur->items[cur->count++] = p;
+                return;
+            }
+            auto* b = static_cast<FreeBatch*>(p);
+            b->next = cur;
+            b->count = 0;
+            cur = b;
+        });
+        rebuilt[i] = cur;
+    }
+    // (The chain built above runs from the newest batch back; order does not matter to the lists.)
+    for (unsigned i = 0; i < shards; ++i) {
+        if (!rebuilt[i])
+            continue;
+        auto* tail = static_cast<FreeBatch*>(rebuilt[i]);
+        while (tail->next)
+            tail = static_cast<FreeBatch*>(tail->next);
+        std::lock_guard<std::mutex> g(shards_[i].mu);
+        tail->next = shards_[i].freeHead;
+        shards_[i].freeHead = rebuilt[i];
+        shards_[i].freeCount += stayed[i];
+    }
+    std::size_t stayedAll = 0;
+    for (unsigned i = 0; i < shards; ++i)
+        stayedAll += stayed[i];
+    lastStayed_.store(stayedAll, std::memory_order_relaxed);
+    // 4. The pages of the blocks trimmed now go back (once each: their marks are cleared as they go), and those slabs
+    //    join the list `takeTrimmed` serves from.
+    std::size_t given = 0;
+    while (touched) {
+        Slab* sl = touched;
+        touched = sl->nextTouched;
+        sl->nextTouched = nullptr;
+        sl->touched = false;
+        const auto slab = reinterpret_cast<std::uintptr_t>(sl);
+        std::uintptr_t runFrom = 0, runTo = 0;
+        for (std::uintptr_t from = (slab + firstBlockOffset_ + page - 1) & ~(page - 1); from + page <= slab + blocksEnd; from += page) {
+            std::size_t first, last;
+            bool fresh = false, all = pageBlocks(sl, from, &first, &last);
+            for (std::size_t j = first; all && j <= last; ++j) {
+                all = test(sl->bits + 2 * bitmapWords_, j);
+                fresh = fresh || test(sl->bits + bitmapWords_, j);
+            }
+            if (all && fresh) {
+                if (runTo != from) {
+                    if (runTo > runFrom)
+                        sys::vmDiscard(reinterpret_cast<void*>(runFrom), runTo - runFrom);
+                    runFrom = from;
+                }
+                runTo = from + page;
+                given += page;
+            }
+        }
+        if (runTo > runFrom)
+            sys::vmDiscard(reinterpret_cast<void*>(runFrom), runTo - runFrom);
+        for (std::size_t w = 0; w < bitmapWords_; ++w)
+            sl->bits[bitmapWords_ + w].store(0, std::memory_order_relaxed);
+        if (!sl->onTrimmedList) {
+            sl->onTrimmedList = true;
+            sl->nextTrimmed = trimmedHead_.load(std::memory_order_relaxed);
+            trimmedHead_.store(sl, std::memory_order_relaxed);
+        }
+    }
+    return given;
 }
 
 }  // namespace mem

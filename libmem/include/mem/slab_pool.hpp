@@ -86,6 +86,12 @@ public:
     // blocks stay in the pool and fault back in on use. No effect for blocks under two system pages. Returns the
     // bytes offered back. Blocks in thread caches are skipped.
     std::size_t trimFree() noexcept;
+    // For blocks under two pages, which trimFree leaves alone: once at least 1 MiB of blocks has come back since the last
+    // call, the pages that hold only free blocks go back to the OS. Their blocks leave the shared lists (the lists are
+    // made again of the others, whose blocks hold them) and are handed out again, zero-filled, before a slab is mapped.
+    // The lists are taken out meanwhile (no shard lock is held across a syscall). Blocks in thread caches keep their
+    // pages. Returns the bytes given back.
+    std::size_t trimPages() noexcept;
 
     std::size_t blockBytes() const noexcept { return blockBytes_; }
     std::size_t blocksPerSlab() const noexcept { return blocksPerSlab_; }
@@ -122,6 +128,7 @@ private:
     std::size_t refillBatch(void** out, std::size_t want) noexcept;   // free list, carve, steal, then a new slab
     void pushToShard(void* const* blocks, std::size_t count) noexcept;
     std::size_t popFree(Shard& sh, void** out, std::size_t want) noexcept;   // sh.mu held
+    std::size_t takeTrimmed(void** out, std::size_t want) noexcept;   // blocks trimPages took off the lists
     std::size_t batchRoom() const noexcept;   // how many other blocks' addresses one free block can hold
     bool markAllocated(void* p) noexcept;          // sets the block's bit; false = corruption
     bool clearAllocated(void* p) noexcept;         // validates the pointer and clears the bit; false = misuse
@@ -143,6 +150,11 @@ private:
     std::mutex growMu_;                                 // serialises slab creation + registry insertion
     std::atomic<std::size_t> slabs_{0};
     std::atomic<bool> sealed_{false};
+    std::atomic<std::uint64_t> pushedSinceTrim_{0};   // blocks put on the shared lists since trimPages last ran
+    std::atomic<std::uint64_t> lastStayed_{0};        // blocks the last trimPages left on the lists
+    std::mutex trimMu_;                               // one trimPages at a time (it owns the slabs' scratch bitmaps)
+    std::mutex trimmedMu_;                            // the trimmed blocks: their bitmaps and the list of their slabs
+    std::atomic<Slab*> trimmedHead_{nullptr};
 
     // Slow-path counters (shared across threads) and the per-thread cache bookkeeping.
     Counters counters_;
