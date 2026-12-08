@@ -149,6 +149,7 @@ private:
     std::atomic<std::size_t> idleBytes_{0};                                     // == counters_.retainedBytes
     std::atomic<std::uint32_t> idleCount_[ClassTable::kMaxClasses] = {};       // all stripes; for maxIdlePerLargeClass
     alignas(64) std::atomic<std::uint64_t> lastAgeNs_{0};
+    std::atomic<std::uint64_t> lastPageTrimNs_{0};  // trim(): the small classes' pages go back at most once a second
 
     Counters counters_;
     std::atomic<std::uint64_t> mapped_{0};
