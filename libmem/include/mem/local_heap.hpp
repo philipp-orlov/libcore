@@ -95,6 +95,11 @@ public:
         return allocateSlow(cls);
     }
 
+    // A request above kMaxSmall made smaller where it is, to hold at least `newBytes` (also above kMaxSmall): what to pass
+    // to deallocate from now on, or 0 when it stays as it was (a class the pool cannot shrink in place, or nothing to give
+    // back). Pages past the new end go back to the OS; the object never moves.
+    std::size_t shrinkLarge(void* p, std::size_t bytes, std::size_t newBytes) noexcept;
+
     // `bytes` is what was passed to allocate. Never makes a system call for a small request.
     BASE_ALWAYS_INLINE void deallocate(void* p, std::size_t bytes) noexcept {
         if (BASE_UNLIKELY(bytes - 1 >= kMaxSmall)) {

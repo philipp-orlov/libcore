@@ -229,6 +229,30 @@ void* LocalHeap::allocateLarge(std::size_t bytes) {
     }
 }
 
+std::size_t LocalHeap::shrinkLarge(void* p, std::size_t bytes, std::size_t newBytes) noexcept {
+    if (bytes <= kMaxSmall || newBytes <= kMaxSmall || newBytes >= bytes)
+        return 0;
+    const ClassTable& classes = large_->classes();
+    if (bytes > classes.maxBytes()) {
+        // Mapped on its own: the pages past the new end are unmapped (deallocate unmaps what is left, by the new size).
+        if (newBytes <= classes.maxBytes())
+            return 0;
+        const std::size_t keep = sys::roundUpToPage(newBytes), had = sys::roundUpToPage(bytes);
+        if (keep >= had)
+            return 0;
+        sys::vmUnmap(static_cast<char*>(p) + keep, had - keep);
+    } else {
+        const std::size_t from = classes.classOf(bytes), to = classes.classOf(newBytes);
+        if (from == to)
+            return 0;
+        const SizeClassPool::Block b = large_->tryResize({p, classes.bytesOf(from)}, newBytes);
+        if (b.data != p)
+            return 0;  // (a shrink is done in place or not at all)
+    }
+    largeBytes_ -= bytes - newBytes;
+    return newBytes;
+}
+
 void LocalHeap::deallocateLarge(void* p, std::size_t bytes) noexcept {
     largeBytes_ -= bytes;
     const ClassTable& classes = large_->classes();

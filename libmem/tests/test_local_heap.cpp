@@ -9,6 +9,7 @@
 
 #include "bench/alloc_budget.hpp"
 #include "mem/local_heap.hpp"
+#include "mem/size_class_pool.hpp"
 #include "mini_test.hpp"
 #include "sys/proc.hpp"
 #include "sys/vm.hpp"
@@ -325,6 +326,29 @@ TEST(ownerOfNamesTheHeapsOwnerForEverySmallSlot) {
         a.deallocate(p, bytes);
     for (auto& [p, bytes] : fromB)
         b.deallocate(p, bytes);
+}
+
+TEST(aLargeRequestShrinksWhereItIs) {
+    mem::LocalHeap heap;
+    const std::size_t past = mem::SizeClassPool::global().classes().maxBytes();
+    for (const std::size_t bytes : {std::size_t(4) << 20, past + (std::size_t(8) << 20)}) {
+        auto* p = static_cast<unsigned char*>(heap.allocate(bytes));
+        std::memset(p, 0x5A, bytes);
+        // (Mapped on its own past the classes: it stays so, so it is kept above them.)
+        const std::size_t keep = bytes > past ? past + (std::size_t(1) << 20) + 100 : bytes / 3 + 100;
+        const std::size_t now = heap.shrinkLarge(p, bytes, keep);
+        CHECK_EQ(now, keep);
+        CHECK_EQ(heap.stats().largeBytes, std::uint64_t(keep));
+        CHECK(std::all_of(p, p + keep, [](unsigned char c) { return c == 0x5A; }));
+        // Nothing to gain, or below kMaxSmall: left as it is.
+        CHECK_EQ(heap.shrinkLarge(p, keep, keep), 0u);
+        CHECK_EQ(heap.shrinkLarge(p, keep, mem::LocalHeap::kMaxSmall), 0u);
+        heap.deallocate(p, now);
+        CHECK_EQ(heap.stats().largeBytes, 0u);
+    }
+    void* small = heap.allocate(64 << 10);
+    CHECK_EQ(heap.shrinkLarge(small, 64 << 10, 64 << 10), 0u);
+    heap.deallocate(small, 64 << 10);
 }
 
 int main() { return tst::runAll("local_heap"); }
