@@ -104,6 +104,7 @@ struct IoLoop::Impl
     // Operations that hit the synchronous nesting limit, run from run()'s
     // top level after the current event batch.
     std::vector<uint64_t> deferred;
+    std::vector<uint64_t> deferredBatch;  // what runDeferred() is working through
     // Objects a callback may have released mid-dispatch while frames below
     // still refer to them (a connection's Impl closed from inside its own
     // completion callback, say), kept alive until the round has finished.
@@ -174,17 +175,15 @@ struct IoLoop::Impl
     void runDeferred()
     {
         // Handlers may defer themselves again while this runs; those wait
-        // for the next round.
-        std::vector<uint64_t> batch;
-        batch.swap(deferred);
-        for (uint64_t token : batch) {
+        // for the next round. The two vectors trade places, so both keep
+        // their capacity also when a handler defers itself every round (a
+        // read re-armed from its own callback): no allocation per round.
+        deferredBatch.swap(deferred);
+        for (uint64_t token : deferredBatch) {
             if (EventHandler* handler = findHandler(token))
                 handler->onDeferred();
         }
-        if (deferred.empty()) {
-            batch.clear();
-            deferred.swap(batch);  // keep the capacity
-        }
+        deferredBatch.clear();
     }
 
     // A loop that is awake will see what was just queued when it next checks,
@@ -714,6 +713,8 @@ size_t TcpConnection::tryWrite(const unsigned char* head, size_t headLength,
     }
     return static_cast<size_t>(n);
 }
+
+void TcpConnection::preferEdgeTriggered() {}
 
 void TcpConnection::close()
 {

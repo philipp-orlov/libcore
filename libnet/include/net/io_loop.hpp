@@ -162,6 +162,12 @@ public:
     size_t tryWrite(const unsigned char* head, size_t headLength, const unsigned char* body,
                     size_t bodyLength);
 
+    // A hint from the owner: this peer sends requests ahead of the answers
+    // (pipelining). The epoll backend then reports the connection edge-
+    // triggered, which serves such a peer faster; level triggering serves one
+    // that waits for each answer faster. Other backends ignore it.
+    void preferEdgeTriggered();
+
     void close();
     bool isOpen() const;
     socket_t nativeHandle() const { return fd_; }

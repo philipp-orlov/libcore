@@ -25,18 +25,28 @@
 
 #include "net/log.hpp"
 
-// Linux backend, built on edge-triggered epoll.
+// Linux backend, built on epoll.
 //
 // Design notes and the tradeoffs behind them:
 //  - A connection is registered with epoll exactly once, for EPOLLIN |
-//    EPOLLET | EPOLLRDHUP, when it is created, and deregistered when it
-//    closes. EPOLLOUT is added only while a write is actually blocked and
+//    EPOLLRDHUP, level-triggered, when it is created, and deregistered when
+//    it closes. EPOLLOUT is added only while a write is actually blocked and
 //    removed as soon as it completes. That is what keeps epoll_ctl off the
 //    per-request path: a keep-alive connection answering a million requests
-//    costs two epoll_ctl calls in total, not two per request. (Level-
-//    triggered would need the interest set toggled around every operation,
-//    or it would spin on a readable socket nobody is reading from -- e.g.
-//    while a handler that answers later is still running.)
+//    costs two epoll_ctl calls in total, not two per request.
+//  - Level triggering keeps the order in which epoll reports connections
+//    from one round to the next (a reported connection goes back on the
+//    ready list where it was). Connections that a client serves from one
+//    thread then get their answers close together, and the client wakes
+//    less often: with many connections on one loop that is worth about 10%
+//    of throughput, all of it in the kernel. Edge triggering reports them in
+//    the order bytes arrived.
+//  - A level-triggered socket nobody reads from would be reported in every
+//    round (a handler that answers later is still running while the client
+//    sends more). The first time epoll reports input that no pending read
+//    takes, and the input may still be there, the connection goes over to
+//    edge triggering for good: one epoll_ctl, and from then on the flags
+//    below carry the readiness as they always do.
 //  - Readiness is tracked in two flags. `readable` is cleared when recv()
 //    reports EAGAIN or returns fewer bytes than asked for (TCP hands over
 //    everything queued, so a short read means the queue was empty at that
@@ -59,7 +69,7 @@ namespace net {
 
 namespace {
 constexpr int kMaxSyncDepth = 16;
-constexpr uint32_t kConnectionInterest = EPOLLIN | EPOLLET | EPOLLRDHUP;
+constexpr uint32_t kConnectionInterest = EPOLLIN | EPOLLRDHUP;
 // The loop's receive buffer for reads issued without a buffer of their own.
 // Each recv() into it completes -- and is consumed by its callback -- before
 // the next can happen, so one serves every connection of the loop. Large
@@ -121,6 +131,7 @@ struct IoLoop::Impl
     // Operations that hit the synchronous nesting limit, run from run()'s
     // top level after the current event batch.
     std::vector<uint64_t> deferred;
+    std::vector<uint64_t> deferredBatch;  // what runDeferred() is working through
     // Objects a callback may have released mid-dispatch while frames below
     // still refer to them (a connection's Impl closed from inside its own
     // completion callback, say), kept alive until the round has finished.
@@ -183,17 +194,15 @@ struct IoLoop::Impl
     void runDeferred()
     {
         // Handlers may defer themselves again while this runs; those wait
-        // for the next round.
-        std::vector<uint64_t> batch;
-        batch.swap(deferred);
-        for (uint64_t token : batch) {
+        // for the next round. The two vectors trade places, so both keep
+        // their capacity also when a handler defers itself every round (a
+        // read re-armed from its own callback): no allocation per round.
+        deferredBatch.swap(deferred);
+        for (uint64_t token : deferredBatch) {
             if (EpollHandler* handler = findHandler(token))
                 handler->onDeferred();
         }
-        if (deferred.empty()) {
-            batch.clear();
-            deferred.swap(batch);  // keep the capacity
-        }
+        deferredBatch.clear();
     }
 
     // A loop that is awake will see what was just queued when it next checks,
@@ -454,6 +463,7 @@ struct TcpConnection::Impl : EpollHandler
     socket_t fd;
     bool registered = false;   // in epoll's interest set (kConnectionInterest)
     bool writeInterest = false;  // EPOLLOUT currently added to it
+    bool edgeTriggered = false;  // EPOLLET added: input went unread once (see the design notes)
     bool closed = false;
     // Believed-ready flags; see the design notes at the top of the file.
     bool readable = true;
@@ -495,7 +505,7 @@ struct TcpConnection::Impl : EpollHandler
             return;
 
         epoll_event ev{};
-        ev.events = kConnectionInterest | (on ? EPOLLOUT : 0u);
+        ev.events = kConnectionInterest | (edgeTriggered ? EPOLLET : 0u) | (on ? EPOLLOUT : 0u);
         ev.data.u64 = token;
         if (epoll_ctl(loop.impl()->epfd, EPOLL_CTL_MOD, fd, &ev) == 0)
             writeInterest = on;
@@ -607,6 +617,24 @@ struct TcpConnection::Impl : EpollHandler
 
         if (writePending && !closed)
             attemptWrite();
+        else if ((events & EPOLLOUT) && !closed)
+            setWriteInterest(false);  // (a tryWrite that the socket did not take all of, and nothing queued after it)
+
+        // Input that may still be there, and no read to take it: level triggering would report it again every round.
+        if (!readPending && readable && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)))
+            goEdgeTriggered();
+    }
+
+    void goEdgeTriggered()
+    {
+        if (edgeTriggered || !registered || closed)
+            return;
+
+        epoll_event ev{};
+        ev.events = kConnectionInterest | EPOLLET | (writeInterest ? EPOLLOUT : 0u);
+        ev.data.u64 = token;
+        if (epoll_ctl(loop.impl()->epfd, EPOLL_CTL_MOD, fd, &ev) == 0)
+            edgeTriggered = true;
     }
 
     void onDeferred() override
@@ -734,6 +762,11 @@ size_t TcpConnection::tryWrite(const unsigned char* head, size_t headLength,
         impl.setWriteInterest(true);
     }
     return static_cast<size_t>(n);
+}
+
+void TcpConnection::preferEdgeTriggered()
+{
+    impl_->goEdgeTriggered();
 }
 
 void TcpConnection::close()

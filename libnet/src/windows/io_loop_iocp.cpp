@@ -639,6 +639,8 @@ size_t TcpConnection::tryWrite(const unsigned char* head, size_t headLength, con
     return sent;
 }
 
+void TcpConnection::preferEdgeTriggered() {}
+
 void TcpConnection::close()
 {
     if (impl_->closed && fd_ == kInvalidSocket)

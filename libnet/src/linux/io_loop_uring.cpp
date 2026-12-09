@@ -727,6 +727,8 @@ size_t TcpConnection::tryWrite(const unsigned char* head, size_t headLength,
     return n < 0 ? 0 : static_cast<size_t>(n);
 }
 
+void TcpConnection::preferEdgeTriggered() {}
+
 void TcpConnection::close()
 {
     Impl& impl = *impl_;
