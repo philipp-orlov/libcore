@@ -9,6 +9,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -87,6 +88,24 @@ struct EpollHandler
     virtual void onDeferred() = 0;
     virtual ~EpollHandler() = default;
 };
+
+// recv, send and sendmsg straight to the kernel. glibc's wrappers are cancellation points: in a process with more than
+// one thread, each call does two atomic operations on the thread's cancellation state, which on the request path
+// cost more than the rest of the user-space work for a small message. No loop thread is ever cancelled.
+ssize_t rawRecv(int fd, void* buffer, size_t length)
+{
+    return ::syscall(SYS_recvfrom, fd, buffer, length, 0, nullptr, nullptr);
+}
+
+ssize_t rawSend(int fd, const void* data, size_t length)
+{
+    return ::syscall(SYS_sendto, fd, data, length, MSG_NOSIGNAL, nullptr, 0);
+}
+
+ssize_t rawSendmsg(int fd, const msghdr* message)
+{
+    return ::syscall(SYS_sendmsg, fd, message, MSG_NOSIGNAL);
+}
 
 struct SyncDepth
 {
@@ -457,10 +476,14 @@ private:
     IoLoop::Impl* loop_;
 };
 
-struct TcpConnection::Impl : EpollHandler
+struct alignas(64) TcpConnection::Impl : EpollHandler
 {
+    // The flags and what a read needs are in the object's first cache line, the rest of a read and the write in the
+    // second: a connection is cold when its next event arrives, and each line it touches is a cache miss.
     IoLoop& loop;
     socket_t fd;
+    bool readPending = false;
+    bool writePending = false;
     bool registered = false;   // in epoll's interest set (kConnectionInterest)
     bool writeInterest = false;  // EPOLLOUT currently added to it
     bool edgeTriggered = false;  // EPOLLET added: input went unread once (see the design notes)
@@ -476,13 +499,11 @@ struct TcpConnection::Impl : EpollHandler
     unsigned char* readBuf = nullptr;
     size_t readCap = 0;
     IoCallback readCallback;
-    bool readPending = false;
 
     const unsigned char* writeBuf = nullptr;
     size_t writeLen = 0;
     size_t writeOffset = 0;
     IoCallback writeCallback;
-    bool writePending = false;
 
     explicit Impl(IoLoop& l, socket_t f) : loop(l), fd(f) {}
 
@@ -527,7 +548,7 @@ struct TcpConnection::Impl : EpollHandler
         const size_t capacity = readBuf ? readCap : kReceiveBufferBytes;
         ssize_t n;
         do {
-            n = ::recv(fd, target, capacity, 0);
+            n = rawRecv(fd, target, capacity);
         } while (n < 0 && errno == EINTR);
         if (n >= 0) {
             if (static_cast<size_t>(n) < capacity && !peerHungUp)
@@ -560,13 +581,7 @@ struct TcpConnection::Impl : EpollHandler
 
         ssize_t n;
         do {
-            n = ::send(fd, writeBuf + writeOffset, writeLen - writeOffset,
-#ifdef MSG_NOSIGNAL
-                       MSG_NOSIGNAL
-#else
-                       0
-#endif
-            );
+            n = rawSend(fd, writeBuf + writeOffset, writeLen - writeOffset);
         } while (n < 0 && errno == EINTR);
         if (n >= 0) {
             writeOffset += static_cast<size_t>(n);
@@ -687,7 +702,9 @@ void TcpConnection::asyncRead(unsigned char* buffer, size_t bufferCapacity, IoCa
     impl.readCap = bufferCapacity;
     impl.readCallback = std::move(callback);
     impl.readPending = true;
-    impl.attemptOrDefer(&Impl::attemptRead);
+    // The usual call comes from a read that emptied the socket: there is nothing to attempt before the next event.
+    if (impl.readable)
+        impl.attemptOrDefer(&Impl::attemptRead);
 }
 
 bool TcpConnection::cancelRead()
@@ -730,24 +747,25 @@ size_t TcpConnection::tryWrite(const unsigned char* head, size_t headLength,
     if (impl.writePending || impl.closed || !impl.writable)
         return 0;
 
-    iovec parts[2];
-    parts[0].iov_base = const_cast<unsigned char*>(head);
-    parts[0].iov_len = headLength;
-    parts[1].iov_base = const_cast<unsigned char*>(body);
-    parts[1].iov_len = bodyLength;
-    msghdr message{};
-    message.msg_iov = parts;
-    message.msg_iovlen = 2;
     ssize_t n;
-    do {
-        n = ::sendmsg(fd_, &message,
-#ifdef MSG_NOSIGNAL
-                      MSG_NOSIGNAL
-#else
-                      0
-#endif
-        );
-    } while (n < 0 && errno == EINTR);
+    if (bodyLength == 0) {
+        // One part: a plain send, which costs the kernel less than a sendmsg.
+        do {
+            n = rawSend(fd_, head, headLength);
+        } while (n < 0 && errno == EINTR);
+    } else {
+        iovec parts[2];
+        parts[0].iov_base = const_cast<unsigned char*>(head);
+        parts[0].iov_len = headLength;
+        parts[1].iov_base = const_cast<unsigned char*>(body);
+        parts[1].iov_len = bodyLength;
+        msghdr message{};
+        message.msg_iov = parts;
+        message.msg_iovlen = 2;
+        do {
+            n = rawSendmsg(fd_, &message);
+        } while (n < 0 && errno == EINTR);
+    }
     if (n < 0) {
         // Any other failure is left for the asyncWrite that follows to
         // report through its callback.
