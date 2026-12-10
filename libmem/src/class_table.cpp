@@ -36,6 +36,7 @@ ClassTable ClassTable::pow2(std::size_t minBytes, std::size_t maxBytes) {
             throw base::Error(base::Code::InvalidArgument, "ClassTable: too many classes");
         t.sizes_[t.count_++] = s;
     }
+    t.indexSmall();
     return t;
 }
 
@@ -62,6 +63,7 @@ ClassTable ClassTable::quarterSteps(std::size_t minBytes, std::size_t maxBytes) 
         if (s >= maxBytes)
             break;
     }
+    t.indexSmall();
     return t;
 }
 
@@ -77,12 +79,22 @@ ClassTable ClassTable::custom(const std::size_t* sizes, std::size_t count) {
         t.sizes_[i] = sizes[i];
     }
     t.count_ = count;
+    t.indexSmall();
     return t;
 }
 
 ClassTable ClassTable::custom(std::initializer_list<std::size_t> sizes) { return custom(sizes.begin(), sizes.size()); }
 
-std::size_t ClassTable::classOf(std::size_t bytes) const noexcept {
+void ClassTable::indexSmall() noexcept {
+    std::size_t cls = 0;
+    for (std::size_t i = 0; i < small_.size(); ++i) {
+        while (cls < count_ && sizes_[cls] < i * 16)
+            ++cls;
+        small_[i] = cls < count_ ? static_cast<std::uint8_t>(cls + 1) : 0;
+    }
+}
+
+std::size_t ClassTable::classOfLarge(std::size_t bytes) const noexcept {
     if (bytes > maxBytes())
         return npos;
     if (bytes <= sizes_[0])
