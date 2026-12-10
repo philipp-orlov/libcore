@@ -12,10 +12,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <netdb.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
@@ -773,6 +776,23 @@ const std::string& TcpConnection::peerAddress() const
     if (fd_ == kInvalidSocket ||
         getpeername(fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0)
         return peerAddress_;
+
+    // getnameinfo makes three heap blocks for each call here, and a server calls this for each connection. An
+    // address with no scope needs only inet_ntop, which gives the same text.
+    const auto* in4 = reinterpret_cast<const sockaddr_in*>(&addr);
+    const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+    if (addr.ss_family == AF_INET || (addr.ss_family == AF_INET6 && in6->sin6_scope_id == 0)) {
+        const bool v4 = addr.ss_family == AF_INET;
+        char text[INET6_ADDRSTRLEN + 8] = {0};
+        if (inet_ntop(addr.ss_family, v4 ? static_cast<const void*>(&in4->sin_addr) : &in6->sin6_addr, text,
+                      INET6_ADDRSTRLEN) == nullptr)
+            return peerAddress_;
+        const std::size_t hostLength = std::strlen(text);
+        std::snprintf(text + hostLength, sizeof(text) - hostLength, ":%u",
+                      static_cast<unsigned>(ntohs(v4 ? in4->sin_port : in6->sin6_port)));
+        peerAddress_ = text;
+        return peerAddress_;
+    }
 
     char host[NI_MAXHOST] = {0};
     char port[NI_MAXSERV] = {0};
