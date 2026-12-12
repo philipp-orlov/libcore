@@ -8,6 +8,18 @@ if(WIN32)
 endif()
 core_target_defaults(core_crypt)
 
+# The differential fuzzer against OpenSSL (fuzz/): a libFuzzer executable, so the compiler must be Clang.
+#   cmake -DCMAKE_CXX_COMPILER=clang++ -DCRYPT_BUILD_FUZZ=ON ...; libcrypt/fuzz_crypt_diff -max_total_time=3600
+option(CRYPT_BUILD_FUZZ "Build the fuzz targets of libcrypt (Clang and OpenSSL)" OFF)
+if(CRYPT_BUILD_FUZZ)
+    find_package(OpenSSL REQUIRED)
+    add_executable(fuzz_crypt_diff fuzz/fuzz_crypt_diff.cpp)
+    target_link_libraries(fuzz_crypt_diff PRIVATE core::crypt OpenSSL::Crypto)
+    target_compile_options(fuzz_crypt_diff PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_options(fuzz_crypt_diff PRIVATE -fsanitize=fuzzer,address,undefined)
+    core_target_defaults(fuzz_crypt_diff)
+endif()
+
 if(CORE_BUILD_TESTS)
     foreach(name chacha ed25519 hmac random x25519)
         add_executable(crypt_test_${name} tests/test_${name}.cpp)
