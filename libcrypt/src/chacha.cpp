@@ -1,0 +1,359 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+#include "crypt/chacha.hpp"
+
+#include <cstring>
+
+#include "crypt/random.hpp"
+#include "crypt_internal.hpp"
+
+namespace crypt {
+
+using namespace detail;
+
+namespace {
+
+inline u32 rotl(u32 x, int n) noexcept { return (x << n) | (x >> (32 - n)); }
+
+inline void quarterRound(u32* x, int a, int b, int c, int d) noexcept
+{
+    x[a] += x[b];
+    x[d] = rotl(x[d] ^ x[a], 16);
+    x[c] += x[d];
+    x[b] = rotl(x[b] ^ x[c], 12);
+    x[a] += x[b];
+    x[d] = rotl(x[d] ^ x[a], 8);
+    x[c] += x[d];
+    x[b] = rotl(x[b] ^ x[c], 7);
+}
+
+/// The key stream block of `state`.
+void chachaBlock(u8* out, const u32* state) noexcept
+{
+    u32 x[16];
+    std::memcpy(x, state, sizeof x);
+    for (int round = 0; round < 10; ++round) {
+        quarterRound(x, 0, 4, 8, 12);
+        quarterRound(x, 1, 5, 9, 13);
+        quarterRound(x, 2, 6, 10, 14);
+        quarterRound(x, 3, 7, 11, 15);
+        quarterRound(x, 0, 5, 10, 15);
+        quarterRound(x, 1, 6, 11, 12);
+        quarterRound(x, 2, 7, 8, 13);
+        quarterRound(x, 3, 4, 9, 14);
+    }
+    for (int i = 0; i < 16; ++i)
+        storeLe32(out + 4 * i, x[i] + state[i]);
+    secureClear(x, sizeof x);
+}
+
+void setKey(u32* state, const u8* key) noexcept
+{
+    state[0] = 0x61707865u;  // "expand 32-byte k"
+    state[1] = 0x3320646eu;
+    state[2] = 0x79622d32u;
+    state[3] = 0x6b206574u;
+    for (int i = 0; i < 8; ++i)
+        state[4 + i] = loadLe32(key + 4 * i);
+}
+
+void storeBe64(u8* p, u64 v) noexcept
+{
+    for (int i = 0; i < 8; ++i)
+        p[i] = u8(v >> (56 - 8 * i));
+}
+
+}  // namespace
+
+ChaCha20::ChaCha20(const std::uint8_t* key, const std::uint8_t* nonce12, std::uint32_t counter) noexcept
+{
+    setKey(state_, key);
+    state_[12] = counter;
+    for (int i = 0; i < 3; ++i)
+        state_[13 + i] = loadLe32(nonce12 + 4 * i);
+}
+
+ChaCha20 ChaCha20::withNonce8(const std::uint8_t* key, const std::uint8_t* nonce8, std::uint64_t counter) noexcept
+{
+    ChaCha20 c;
+    setKey(c.state_, key);
+    c.state_[12] = u32(counter);
+    c.state_[13] = u32(counter >> 32);
+    c.state_[14] = loadLe32(nonce8);
+    c.state_[15] = loadLe32(nonce8 + 4);
+    return c;
+}
+
+ChaCha20::~ChaCha20()
+{
+    secureClear(state_, sizeof state_);
+    secureClear(block_, sizeof block_);
+}
+
+void ChaCha20::crypt(std::uint8_t* out, const std::uint8_t* in, std::size_t size) noexcept
+{
+    while (size) {
+        if (left_ == 0) {
+            chachaBlock(block_, state_);
+            // The counter of the original form is 64 bits. The RFC form must not reach the carry (see the header).
+            if (++state_[12] == 0)
+                ++state_[13];
+            left_ = 64;
+        }
+        const std::size_t n = size < left_ ? size : left_;
+        const u8* stream = block_ + (64 - left_);
+        for (std::size_t i = 0; i < n; ++i)
+            out[i] = u8(in[i] ^ stream[i]);
+        out += n;
+        in += n;
+        size -= n;
+        left_ -= n;
+    }
+}
+
+// ---- Poly1305: the sum of the 17-byte blocks times powers of r, modulo 2^130 - 5, in five 26-bit limbs ----------
+
+Poly1305::Poly1305(const std::uint8_t* key) noexcept
+{
+    r_[0] = loadLe32(key) & 0x3ffffffu;
+    r_[1] = (loadLe32(key + 3) >> 2) & 0x3ffff03u;
+    r_[2] = (loadLe32(key + 6) >> 4) & 0x3ffc0ffu;
+    r_[3] = (loadLe32(key + 9) >> 6) & 0x3f03fffu;
+    r_[4] = (loadLe32(key + 12) >> 8) & 0x00fffffu;
+    for (int i = 0; i < 4; ++i)
+        pad_[i] = loadLe32(key + 16 + 4 * i);
+}
+
+Poly1305::~Poly1305()
+{
+    secureClear(r_, sizeof r_);
+    secureClear(h_, sizeof h_);
+    secureClear(pad_, sizeof pad_);
+    secureClear(pending_, sizeof pending_);
+}
+
+void Poly1305::blocks(const std::uint8_t* data, std::size_t count, std::uint32_t highBit) noexcept
+{
+    const u32 r0 = r_[0], r1 = r_[1], r2 = r_[2], r3 = r_[3], r4 = r_[4];
+    const u32 s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5;
+    u32 h0 = h_[0], h1 = h_[1], h2 = h_[2], h3 = h_[3], h4 = h_[4];
+    for (; count; --count, data += 16) {
+        h0 += loadLe32(data) & 0x3ffffffu;
+        h1 += (loadLe32(data + 3) >> 2) & 0x3ffffffu;
+        h2 += (loadLe32(data + 6) >> 4) & 0x3ffffffu;
+        h3 += (loadLe32(data + 9) >> 6) & 0x3ffffffu;
+        h4 += (loadLe32(data + 12) >> 8) | highBit;
+
+        const u64 d0 = u64(h0) * r0 + u64(h1) * s4 + u64(h2) * s3 + u64(h3) * s2 + u64(h4) * s1;
+        u64 d1 = u64(h0) * r1 + u64(h1) * r0 + u64(h2) * s4 + u64(h3) * s3 + u64(h4) * s2;
+        u64 d2 = u64(h0) * r2 + u64(h1) * r1 + u64(h2) * r0 + u64(h3) * s4 + u64(h4) * s3;
+        u64 d3 = u64(h0) * r3 + u64(h1) * r2 + u64(h2) * r1 + u64(h3) * r0 + u64(h4) * s4;
+        u64 d4 = u64(h0) * r4 + u64(h1) * r3 + u64(h2) * r2 + u64(h3) * r1 + u64(h4) * r0;
+
+        u32 c = u32(d0 >> 26);
+        h0 = u32(d0) & 0x3ffffffu;
+        d1 += c;
+        c = u32(d1 >> 26);
+        h1 = u32(d1) & 0x3ffffffu;
+        d2 += c;
+        c = u32(d2 >> 26);
+        h2 = u32(d2) & 0x3ffffffu;
+        d3 += c;
+        c = u32(d3 >> 26);
+        h3 = u32(d3) & 0x3ffffffu;
+        d4 += c;
+        c = u32(d4 >> 26);
+        h4 = u32(d4) & 0x3ffffffu;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x3ffffffu;
+        h1 += c;
+    }
+    h_[0] = h0;
+    h_[1] = h1;
+    h_[2] = h2;
+    h_[3] = h3;
+    h_[4] = h4;
+}
+
+void Poly1305::update(const void* data, std::size_t size) noexcept
+{
+    const auto* p = static_cast<const u8*>(data);
+    if (filled_) {
+        const std::size_t n = size < 16 - filled_ ? size : 16 - filled_;
+        std::memcpy(pending_ + filled_, p, n);
+        p += n;
+        size -= n;
+        filled_ += n;
+        if (filled_ < 16)
+            return;
+        blocks(pending_, 1, 1u << 24);
+        filled_ = 0;
+    }
+    blocks(p, size / 16, 1u << 24);
+    p += size & ~std::size_t(15);
+    size &= 15;
+    if (size)
+        std::memcpy(pending_, p, size);
+    filled_ = size;
+}
+
+void Poly1305::finish(std::uint8_t* tag) noexcept
+{
+    if (filled_) {
+        // The last block is short: its high bit is the byte 1 after the data, not bit 128.
+        pending_[filled_] = 1;
+        std::memset(pending_ + filled_ + 1, 0, 15 - filled_);
+        blocks(pending_, 1, 0);
+    }
+    u32 h0 = h_[0], h1 = h_[1], h2 = h_[2], h3 = h_[3], h4 = h_[4];
+    u32 c = h1 >> 26;
+    h1 &= 0x3ffffffu;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x3ffffffu;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x3ffffffu;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x3ffffffu;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x3ffffffu;
+    h1 += c;
+
+    // g = h - p = h + 5 - 2^130. When g is not negative, h was p or more, and g is the result.
+    u32 g0 = h0 + 5;
+    c = g0 >> 26;
+    g0 &= 0x3ffffffu;
+    u32 g1 = h1 + c;
+    c = g1 >> 26;
+    g1 &= 0x3ffffffu;
+    u32 g2 = h2 + c;
+    c = g2 >> 26;
+    g2 &= 0x3ffffffu;
+    u32 g3 = h3 + c;
+    c = g3 >> 26;
+    g3 &= 0x3ffffffu;
+    const u32 g4 = h4 + c - (1u << 26);
+    const u32 takeG = u32(maskFromBit(1 - (g4 >> 31)));
+    h0 = (h0 & ~takeG) | (g0 & takeG);
+    h1 = (h1 & ~takeG) | (g1 & takeG);
+    h2 = (h2 & ~takeG) | (g2 & takeG);
+    h3 = (h3 & ~takeG) | (g3 & takeG);
+    h4 = (h4 & ~takeG) | (g4 & takeG);
+
+    // The tag is (h + pad) mod 2^128.
+    const u32 w0 = h0 | (h1 << 26), w1 = (h1 >> 6) | (h2 << 20), w2 = (h2 >> 12) | (h3 << 14), w3 = (h3 >> 18) | (h4 << 8);
+    u64 f = u64(w0) + pad_[0];
+    storeLe32(tag, u32(f));
+    f = u64(w1) + pad_[1] + (f >> 32);
+    storeLe32(tag + 4, u32(f));
+    f = u64(w2) + pad_[2] + (f >> 32);
+    storeLe32(tag + 8, u32(f));
+    f = u64(w3) + pad_[3] + (f >> 32);
+    storeLe32(tag + 12, u32(f));
+}
+
+// ---- the AEAD of RFC 8439 -----------------------------------------------------------------------------------------
+
+namespace {
+
+/// The tag over the associated data and the ciphertext, each padded to 16 bytes, and their two lengths.
+void aeadTag(u8* tag, ChaCha20& stream, const void* associated, std::size_t associatedSize, const u8* cipher,
+             std::size_t size) noexcept
+{
+    u8 polyKey[64] = {};
+    stream.crypt(polyKey, polyKey, sizeof polyKey);  // block 0; the body starts at block 1
+    static const u8 kZeros[16] = {};
+    u8 lengths[16];
+    storeLe64(lengths, associatedSize);
+    storeLe64(lengths + 8, size);
+    Poly1305 mac(polyKey);
+    mac.update(associated, associatedSize);
+    mac.update(kZeros, (16 - associatedSize % 16) % 16);
+    mac.update(cipher, size);
+    mac.update(kZeros, (16 - size % 16) % 16);
+    mac.update(lengths, sizeof lengths);
+    mac.finish(tag);
+    secureClear(polyKey, sizeof polyKey);
+}
+
+}  // namespace
+
+void chachaPolySeal(std::uint8_t* out, std::uint8_t* tag, const std::uint8_t* key, const std::uint8_t* nonce,
+                    const void* associated, std::size_t associatedSize, const std::uint8_t* in,
+                    std::size_t size) noexcept
+{
+    ChaCha20 body(key, nonce, 1);
+    body.crypt(out, in, size);
+    ChaCha20 first(key, nonce, 0);
+    aeadTag(tag, first, associated, associatedSize, out, size);
+}
+
+bool chachaPolyOpen(std::uint8_t* out, const std::uint8_t* key, const std::uint8_t* nonce, const void* associated,
+                    std::size_t associatedSize, const std::uint8_t* in, std::size_t size,
+                    const std::uint8_t* tag) noexcept
+{
+    u8 expected[16];
+    ChaCha20 first(key, nonce, 0);
+    aeadTag(expected, first, associated, associatedSize, in, size);
+    if (!equalConstantTime(expected, tag, 16))
+        return false;
+    ChaCha20 body(key, nonce, 1);
+    body.crypt(out, in, size);
+    return true;
+}
+
+// ---- chacha20-poly1305@openssh.com --------------------------------------------------------------------------------
+
+SshChaChaPoly::SshChaChaPoly(const std::uint8_t* key) noexcept { std::memcpy(key_, key, sizeof key_); }
+
+SshChaChaPoly::~SshChaChaPoly() { secureClear(key_, sizeof key_); }
+
+void SshChaChaPoly::cryptLength(std::uint8_t* out, const std::uint8_t* in, std::uint32_t sequence) const noexcept
+{
+    u8 nonce[8];
+    storeBe64(nonce, sequence);
+    ChaCha20 stream = ChaCha20::withNonce8(key_ + 32, nonce);
+    stream.crypt(out, in, 4);
+}
+
+void SshChaChaPoly::seal(std::uint8_t* out, const std::uint8_t* packet, std::size_t size,
+                         std::uint32_t sequence) const noexcept
+{
+    u8 nonce[8], polyKey[32] = {};
+    storeBe64(nonce, sequence);
+    cryptLength(out, packet, sequence);
+    ChaCha20 body = ChaCha20::withNonce8(key_, nonce);
+    body.crypt(polyKey, polyKey, sizeof polyKey);  // the start of block 0
+    body = ChaCha20::withNonce8(key_, nonce, 1);
+    body.crypt(out + 4, packet + 4, size - 4);
+    Poly1305 mac(polyKey);
+    mac.update(out, size);
+    mac.finish(out + size);
+    secureClear(polyKey, sizeof polyKey);
+}
+
+bool SshChaChaPoly::open(std::uint8_t* out, const std::uint8_t* packet, std::size_t size,
+                         std::uint32_t sequence) const noexcept
+{
+    u8 nonce[8], polyKey[32] = {}, expected[16];
+    storeBe64(nonce, sequence);
+    ChaCha20 body = ChaCha20::withNonce8(key_, nonce);
+    body.crypt(polyKey, polyKey, sizeof polyKey);
+    Poly1305 mac(polyKey);
+    mac.update(packet, size);
+    mac.finish(expected);
+    secureClear(polyKey, sizeof polyKey);
+    if (!equalConstantTime(expected, packet + size, 16))
+        return false;
+    cryptLength(out, packet, sequence);
+    body = ChaCha20::withNonce8(key_, nonce, 1);
+    body.crypt(out + 4, packet + 4, size - 4);
+    return true;
+}
+
+}  // namespace crypt
