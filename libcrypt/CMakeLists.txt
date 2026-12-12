@@ -9,7 +9,7 @@ endif()
 core_target_defaults(core_crypt)
 
 if(CORE_BUILD_TESTS)
-    foreach(name chacha ed25519 random x25519)
+    foreach(name chacha ed25519 hmac random x25519)
         add_executable(crypt_test_${name} tests/test_${name}.cpp)
         target_link_libraries(crypt_test_${name} PRIVATE core::crypt)
         target_include_directories(crypt_test_${name} PRIVATE ${CMAKE_SOURCE_DIR}/libbase/tests)
