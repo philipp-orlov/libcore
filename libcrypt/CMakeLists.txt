@@ -34,6 +34,11 @@ if(CORE_BUILD_TESTS)
                  COMMAND ${CRYPT_VALGRIND} --quiet --error-exitcode=1 $<TARGET_FILE:crypt_test_consttime>)
     endif()
 
+    # The timing test (the dudect method). It is not a ctest test: its result depends on what else the computer does.
+    add_executable(crypt_timing tools/timing.cpp)
+    target_link_libraries(crypt_timing PRIVATE core::crypt)
+    core_target_defaults(crypt_timing)
+
     if(CRYPT_WYCHEPROOF_DIR)
         add_test(NAME crypt_wycheproof COMMAND crypt_test_wycheproof ${CRYPT_WYCHEPROOF_DIR})
     endif()
