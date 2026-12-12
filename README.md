@@ -20,6 +20,7 @@ Each component is self-contained and depends only on the components listed befor
 | `libhw` | Hardware probing and metrics (tegrastats, NVML, nvidia-smi, `/proc`) |
 | `libdev` | Device, stream, event, and allocator layer over a driver: a host simulator, or CUDA loaded at runtime |
 | `libnet` | Reactor loops (epoll, io_uring, IOCP), TCP listener and connection |
+| `libcrypt` | Cryptographic primitives for the SSH client, in constant time, with no library underneath: X25519, Ed25519, ChaCha20, Poly1305, their AEAD and `chacha20-poly1305@openssh.com`, HMAC, random bytes from the system. Not reviewed yet: see `libcrypt/README.md` |
 | `libbench` | Benchmark helpers: allocation counting and soak runs |
 | `buildkit` | CMake modules, warning flags, and a sanitizer switch |
 
