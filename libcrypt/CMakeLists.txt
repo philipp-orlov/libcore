@@ -16,4 +16,13 @@ if(CORE_BUILD_TESTS)
         core_target_defaults(crypt_test_${name})
         add_test(NAME crypt_${name} COMMAND crypt_test_${name})
     endforeach()
+
+    # The Wycheproof vectors are not in the repository: tools/fetch_wycheproof.sh downloads them.
+    set(CRYPT_WYCHEPROOF_DIR "" CACHE PATH "Directory of the Wycheproof test vectors; empty: the test is not run")
+    add_executable(crypt_test_wycheproof tests/test_wycheproof.cpp)
+    target_link_libraries(crypt_test_wycheproof PRIVATE core::crypt core::json)
+    core_target_defaults(crypt_test_wycheproof)
+    if(CRYPT_WYCHEPROOF_DIR)
+        add_test(NAME crypt_wycheproof COMMAND crypt_test_wycheproof ${CRYPT_WYCHEPROOF_DIR})
+    endif()
 endif()
