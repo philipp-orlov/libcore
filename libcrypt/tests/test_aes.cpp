@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // AES-CTR against SP 800-38A (F.5.1 and F.5.5) and values of Python's cryptography module for a counter that wraps,
-// a carry in the counter and a long stream.
+// a carry in the counter and a long stream. AES-GCM against the GCM specification and values of the same module.
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -68,6 +68,82 @@ TEST(longStream)
         plain[i] = std::uint8_t(i * 5 + 1);
     const std::string cipher = ctr(kKey256, kCounter, plain, 77);
     CHECK_EQ(cipher.substr(cipher.size() - 64), std::string("32b81698aff1b98c2e526a796a3ac78fe109f8bb89a8abae6489825db7fa9a39"));
+}
+
+TEST(gcm)
+{
+    // Values of Python's cryptography module (OpenSSL). A row: the key size, the message size, the size of the
+    // associated data, the last 16 bytes of the ciphertext, the tag. The bytes of each input follow a rule (below).
+    const struct
+    {
+        std::size_t keyBytes, size, associatedSize;
+        const char *cipherEnd, *tag;
+    } rows[] = {
+        {16, 0, 0, "", "69af7f10ba363cb8185548e394fbb96a"},
+        {16, 0, 20, "", "7536becb0562c31e17fbac2ee707d448"},
+        {16, 1, 0, "91", "3e73991b88fa1105d0268fcd74a1ed29"},
+        {16, 16, 0, "bfc1e58e591f243552495a9d4f039719", "d0be3b67e9f4d9d81c237705881e2527"},
+        {16, 17, 5, "fbcf8efd943840e33bace9bbd3acb859", "b194fbf3f19e62e5262c78cec4ad550d"},
+        {16, 64, 16, "04025a1bd1eb0ce587fddd1498accffc", "a96ae869d9ad51ce9c2e7ac0dbf9c01b"},
+        {16, 100, 33, "2cb5cc921c373e8d641d1db9831431db", "f2edd29238ec82dcb096f6451bd27fc7"},
+        {16, 1000, 7, "f25a1783b29f95683e84a4579acaf5e0", "a3d2977cca9d68dda0c5252af26d2e96"},
+        {32, 0, 0, "", "4b747ec85df9982ef7013f48b40d9d73"},
+        {32, 0, 20, "", "3a3c441a505c3ff8e60d69aa1902c416"},
+        {32, 1, 0, "28", "d2d85918968d000ac19b1452badfeed3"},
+        {32, 16, 0, "dced531b08c6e725113ebe5b2259a626", "b682ce2bcddce376ff24879ab27faf91"},
+        {32, 17, 5, "44418abad45b103aa06079c54b6fa488", "7b835a815ebe75da192e24c4118e3206"},
+        {32, 64, 16, "25c06329acdf2a1304abcc724c8e642f", "47782cf1cd27a5d274dcc9628d4848b7"},
+        {32, 100, 33, "6cda3db0e1dd3effc1164cfb88dac1f1", "d85e35cbdfdeea83994a1b286e95697d"},
+        {32, 1000, 7, "eecc0693f005fe7c708aed5b9ebd3fad", "324753db4629d4e2c17738a3e8722da9"},
+    };
+    for (const auto& row : rows) {
+        Bytes key(row.keyBytes), nonce(12), plain(row.size), associated(row.associatedSize);
+        for (std::size_t i = 0; i < key.size(); ++i)
+            key[i] = std::uint8_t(i * 7 + row.keyBytes);
+        for (std::size_t i = 0; i < nonce.size(); ++i)
+            nonce[i] = std::uint8_t(i * 3 + row.size);
+        for (std::size_t i = 0; i < plain.size(); ++i)
+            plain[i] = std::uint8_t(i * 11 + 1);
+        for (std::size_t i = 0; i < associated.size(); ++i)
+            associated[i] = std::uint8_t(i * 5 + 2);
+        const crypto::AesGcm gcm(key.data(), key.size());
+        Bytes cipher(row.size), tag(16);
+        gcm.seal(cipher.data(), tag.data(), nonce.data(), associated.data(), associated.size(), plain.data(), plain.size());
+        CHECK_EQ(hex(tag), std::string(row.tag));
+        const std::size_t tail = std::min<std::size_t>(16, row.size);
+        CHECK_EQ(hex(Bytes(cipher.end() - std::ptrdiff_t(tail), cipher.end())), std::string(row.cipherEnd));
+
+        Bytes opened(row.size, 0xee);
+        CHECK(gcm.open(opened.data(), nonce.data(), associated.data(), associated.size(), cipher.data(), cipher.size(), tag.data()));
+        CHECK(opened == plain);
+        // One changed bit in the tag, the ciphertext, the associated data or the nonce: refused, and no output.
+        const Bytes untouched(row.size, 0xee);
+        for (int part = 0; part < 4; ++part) {
+            Bytes t = tag, c = cipher, a = associated, n = nonce;
+            Bytes& target = part == 0 ? t : part == 1 ? c : part == 2 ? a : n;
+            if (target.empty())
+                continue;
+            target[target.size() / 2] ^= 0x10;
+            opened = untouched;
+            CHECK(!gcm.open(opened.data(), n.data(), a.data(), a.size(), c.data(), c.size(), t.data()));
+            CHECK(opened == untouched);
+        }
+    }
+}
+
+TEST(gcmSp80038d)
+{
+    // Test case 4 of the GCM specification (McGrew and Viega): a key of 128 bits, 60 bytes, 20 bytes of associated data.
+    const Bytes key = unhex("feffe9928665731c6d6a8f9467308308"), nonce = unhex("cafebabefacedbaddecaf888");
+    const Bytes plain = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                              "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+    const Bytes associated = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    const crypto::AesGcm gcm(key.data(), key.size());
+    Bytes cipher(plain.size()), tag(16);
+    gcm.seal(cipher.data(), tag.data(), nonce.data(), associated.data(), associated.size(), plain.data(), plain.size());
+    CHECK_EQ(hex(cipher), std::string("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+                                      "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"));
+    CHECK_EQ(hex(tag), std::string("5bc94fbc3221a5db94fae95ae7121a47"));
 }
 
 int main()

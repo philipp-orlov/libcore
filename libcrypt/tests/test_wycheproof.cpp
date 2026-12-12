@@ -10,6 +10,7 @@
 #include <iterator>
 #include <string>
 
+#include "crypt/aes.hpp"
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
 #include "crypt/hmac.hpp"
@@ -25,6 +26,8 @@ using json::Json;
 namespace {
 
 int failures = 0;
+/// A test sets this for a vector with parameters that the library does not have (a key size, for example).
+bool notInLibrary = false;
 
 Bytes field(const Json& object, const char* name) { return unhex(object.find(name)->asString()); }
 
@@ -42,13 +45,18 @@ void runFile(const std::string& directory, const char* file,
         ++failures;
         return;
     }
-    int count = 0, accepted = 0, acceptable = 0;
+    int count = 0, accepted = 0, acceptable = 0, skipped = 0;
     const int before = failures;
     for (const Json& group : root.find("testGroups")->asArray()) {
         for (const Json& test : group.find("tests")->asArray()) {
             const std::string& result = test.find("result")->asString();
             bool wrong = false;
+            notInLibrary = false;
             const bool passed = run(group, test, wrong);
+            if (notInLibrary) {
+                ++skipped;
+                continue;
+            }
             ++count;
             if (result == "acceptable") {
                 ++acceptable;
@@ -61,8 +69,8 @@ void runFile(const std::string& directory, const char* file,
             }
         }
     }
-    std::printf("[crypt_wycheproof] %s %s: %d vectors, %d of %d acceptable vectors passed\n",
-                failures == before ? "ok  " : "FAIL", file, count, accepted, acceptable);
+    std::printf("[crypt_wycheproof] %s %s: %d vectors, %d of %d acceptable vectors passed, %d not for this library\n",
+                failures == before ? "ok  " : "FAIL", file, count, accepted, acceptable, skipped);
 }
 
 template <class Digest>
@@ -107,6 +115,25 @@ int main(int argc, char** argv)
                crypto::ed25519Verify(publicKey.data(), message.data(), message.size(), signature.data());
     });
 
+    if (crypto::aesAvailable()) {
+        runFile(directory, "aes_gcm_test.json", [](const Json&, const Json& test, bool& wrong) {
+            const Bytes key = field(test, "key"), nonce = field(test, "iv"), associated = field(test, "aad");
+            const Bytes message = field(test, "msg"), cipher = field(test, "ct"), tag = field(test, "tag");
+            // The library has keys of 128 and 256 bits, a nonce of 96 bits and a tag of 128 bits: SSH uses no other.
+            if ((key.size() != 16 && key.size() != 32) || nonce.size() != 12 || tag.size() != 16) {
+                notInLibrary = true;
+                return false;
+            }
+            const crypto::AesGcm gcm(key.data(), key.size());
+            Bytes plain(cipher.size());
+            if (!gcm.open(plain.data(), nonce.data(), associated.data(), associated.size(), cipher.data(), cipher.size(), tag.data()))
+                return false;
+            Bytes sealed(message.size()), sealedTag(16);
+            gcm.seal(sealed.data(), sealedTag.data(), nonce.data(), associated.data(), associated.size(), message.data(), message.size());
+            wrong = plain != message || sealed != cipher || sealedTag != tag;
+            return true;
+        });
+    }
     runFile(directory, "chacha20_poly1305_test.json", [](const Json&, const Json& test, bool& wrong) {
         const Bytes key = field(test, "key"), nonce = field(test, "iv"), associated = field(test, "aad");
         const Bytes message = field(test, "msg"), cipher = field(test, "ct"), tag = field(test, "tag");

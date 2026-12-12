@@ -33,7 +33,7 @@
 #include <cpuid.h>
 #endif
 #if defined(__GNUC__) || defined(__clang__)
-#define CRYPT_AES_TARGET __attribute__((target("aes,sse4.1")))
+#define CRYPT_AES_TARGET __attribute__((target("aes,pclmul,sse4.1")))
 #else
 #define CRYPT_AES_TARGET
 #endif
@@ -111,6 +111,67 @@ CRYPT_AES_TARGET void aesEncryptBlocks(const AesKey& key, u8* out, const u8* in,
 #endif
 }
 
+namespace {
+
+/// The 127-bit product of two polynomials over GF(2) of 64 coefficients each: one instruction of the processor.
+CRYPT_AES_TARGET inline void clmul(u64 a, u64 b, u64& high, u64& low) noexcept
+{
+#if defined(CRYPT_AES_ARM)
+    const uint64x2_t product = vreinterpretq_u64_p128(vmull_p64(poly64_t(a), poly64_t(b)));
+    low = vgetq_lane_u64(product, 0);
+    high = vgetq_lane_u64(product, 1);
+#elif defined(CRYPT_AES_X64)
+    const __m128i product = _mm_clmulepi64_si128(_mm_cvtsi64_si128(static_cast<long long>(a)),
+                                                 _mm_cvtsi64_si128(static_cast<long long>(b)), 0);
+    low = u64(_mm_cvtsi128_si64(product));
+    high = u64(_mm_extract_epi64(product, 1));
+#else
+    (void)a, (void)b;
+    high = low = 0;
+#endif
+}
+
+inline u64 loadBe64(const u8* p) noexcept
+{
+    u64 v = 0;
+    for (int i = 0; i < 8; ++i)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+inline void storeBe64(u8* p, u64 v) noexcept
+{
+    for (int i = 7; i >= 0; --i, v >>= 8)
+        p[i] = u8(v);
+}
+
+}  // namespace
+
+/// y = y * h in the field of GCM. A block is a number of 128 bits with its first byte highest, so the coefficient of
+/// x^i is bit 127 - i: the polynomials are in reversed bit order.
+CRYPT_AES_TARGET static void ghashMultiply(u64 y[2], const u64 h[2]) noexcept
+{
+    // The 255-bit product p3..p0 of the two numbers (Karatsuba: 3 multiplications).
+    u64 lowHigh, lowLow, highHigh, highLow, midHigh, midLow;
+    clmul(y[1], h[1], lowHigh, lowLow);
+    clmul(y[0], h[0], highHigh, highLow);
+    clmul(y[0] ^ y[1], h[0] ^ h[1], midHigh, midLow);
+    midHigh ^= lowHigh ^ highHigh;
+    midLow ^= lowLow ^ highLow;
+    const u64 p0 = lowLow, p1 = lowHigh ^ midLow, p2 = highLow ^ midHigh, p3 = highHigh;
+    // In reversed bit order the product of the polynomials is that number shifted left by 1: the coefficient of x^k is
+    // bit 255 - k of z3..z0.
+    u64 z3 = (p3 << 1) | (p2 >> 63), z2 = (p2 << 1) | (p1 >> 63), z1 = (p1 << 1) | (p0 >> 63);
+    const u64 z0 = p0 << 1;
+    // Reduction: z1:z0 has x^128 to x^255, and x^128 = x^7 + x^2 + x + 1. A bit j of the low half goes to the bits
+    // j, j-1, j-2 and j-7 of the high half; a position below 0 is in the top of the low half again.
+    z1 ^= (z0 << 63) ^ (z0 << 62) ^ (z0 << 57);
+    z2 ^= z0 ^ (z0 >> 1) ^ (z0 >> 2) ^ (z0 >> 7) ^ (z1 << 63) ^ (z1 << 62) ^ (z1 << 57);
+    z3 ^= z1 ^ (z1 >> 1) ^ (z1 >> 2) ^ (z1 >> 7);
+    y[0] = z3;
+    y[1] = z2;
+}
+
 }  // namespace detail
 
 bool aesAvailable() noexcept
@@ -182,6 +243,120 @@ void AesCtr::crypt(std::uint8_t* out, const std::uint8_t* in, std::size_t size) 
         left_ -= n;
     }
     secureClear(&key, sizeof key);
+}
+
+// ---- GCM
+
+namespace {
+
+/// Adds `size` bytes to the hash `y`: each block of 16 bytes, the last one with zero bytes after it.
+void ghashUpdate(std::uint64_t y[2], const std::uint64_t h[2], const std::uint8_t* data, std::size_t size) noexcept
+{
+    for (; size >= 16; data += 16, size -= 16) {
+        y[0] ^= detail::loadBe64(data);
+        y[1] ^= detail::loadBe64(data + 8);
+        detail::ghashMultiply(y, h);
+    }
+    if (size) {
+        std::uint8_t block[16] = {};
+        std::memcpy(block, data, size);
+        y[0] ^= detail::loadBe64(block);
+        y[1] ^= detail::loadBe64(block + 8);
+        detail::ghashMultiply(y, h);
+    }
+}
+
+}  // namespace
+
+AesGcm::AesGcm(const std::uint8_t* key, std::size_t keyBytes) noexcept
+{
+    detail::AesKey expanded;
+    detail::aesExpandKey(expanded, key, keyBytes);
+    std::memcpy(roundKeys_, expanded.round, sizeof roundKeys_);
+    rounds_ = expanded.rounds;
+    std::uint8_t block[16] = {};
+    detail::aesEncryptBlocks(expanded, block, block, 1);
+    h_[0] = detail::loadBe64(block);
+    h_[1] = detail::loadBe64(block + 8);
+    secureClear(&expanded, sizeof expanded);
+    secureClear(block, sizeof block);
+}
+
+AesGcm::~AesGcm()
+{
+    secureClear(roundKeys_, sizeof roundKeys_);
+    secureClear(h_, sizeof h_);
+}
+
+void AesGcm::crypt(std::uint8_t* out, const std::uint8_t* nonce, const std::uint8_t* in, std::size_t size) const noexcept
+{
+    detail::AesKey key;
+    std::memcpy(key.round, roundKeys_, sizeof roundKeys_);
+    key.rounds = rounds_;
+    // A counter block: the nonce, then a 32-bit counter. Block 1 is for the tag; the data starts at block 2.
+    std::uint8_t blocks[8 * 16];
+    std::uint32_t count = 2;
+    while (size) {
+        const std::size_t n = size < sizeof blocks ? size : sizeof blocks;
+        const std::size_t blockCount = (n + 15) / 16;
+        for (std::size_t i = 0; i < blockCount; ++i, ++count) {
+            std::memcpy(blocks + 16 * i, nonce, 12);
+            blocks[16 * i + 12] = std::uint8_t(count >> 24);
+            blocks[16 * i + 13] = std::uint8_t(count >> 16);
+            blocks[16 * i + 14] = std::uint8_t(count >> 8);
+            blocks[16 * i + 15] = std::uint8_t(count);
+        }
+        detail::aesEncryptBlocks(key, blocks, blocks, blockCount);
+        for (std::size_t i = 0; i < n; ++i)
+            out[i] = std::uint8_t(in[i] ^ blocks[i]);
+        out += n;
+        in += n;
+        size -= n;
+    }
+    secureClear(&key, sizeof key);
+    secureClear(blocks, sizeof blocks);
+}
+
+void AesGcm::tagOf(std::uint8_t* tag, const std::uint8_t* nonce, const void* associated, std::size_t associatedSize,
+                   const std::uint8_t* cipher, std::size_t size) const noexcept
+{
+    std::uint64_t y[2] = {0, 0};
+    ghashUpdate(y, h_, static_cast<const std::uint8_t*>(associated), associatedSize);
+    ghashUpdate(y, h_, cipher, size);
+    y[0] ^= std::uint64_t(associatedSize) * 8;
+    y[1] ^= std::uint64_t(size) * 8;
+    detail::ghashMultiply(y, h_);
+
+    detail::AesKey key;
+    std::memcpy(key.round, roundKeys_, sizeof roundKeys_);
+    key.rounds = rounds_;
+    std::uint8_t block[16];
+    std::memcpy(block, nonce, 12);
+    block[12] = block[13] = block[14] = 0;
+    block[15] = 1;
+    detail::aesEncryptBlocks(key, block, block, 1);
+    detail::storeBe64(tag, y[0] ^ detail::loadBe64(block));
+    detail::storeBe64(tag + 8, y[1] ^ detail::loadBe64(block + 8));
+    secureClear(&key, sizeof key);
+    secureClear(block, sizeof block);
+}
+
+void AesGcm::seal(std::uint8_t* out, std::uint8_t* tag, const std::uint8_t* nonce, const void* associated,
+                  std::size_t associatedSize, const std::uint8_t* in, std::size_t size) const noexcept
+{
+    crypt(out, nonce, in, size);
+    tagOf(tag, nonce, associated, associatedSize, out, size);
+}
+
+bool AesGcm::open(std::uint8_t* out, const std::uint8_t* nonce, const void* associated, std::size_t associatedSize,
+                  const std::uint8_t* in, std::size_t size, const std::uint8_t* tag) const noexcept
+{
+    std::uint8_t expected[16];
+    tagOf(expected, nonce, associated, associatedSize, in, size);
+    if (!equalConstantTime(expected, tag, sizeof expected))
+        return false;
+    crypt(out, nonce, in, size);
+    return true;
 }
 
 }  // namespace crypto
