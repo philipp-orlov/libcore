@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #include "crypt_internal.hpp"
 
@@ -47,9 +48,17 @@ void randomBytes(void* out, std::size_t size) noexcept
 
 void secureClear(void* data, std::size_t size) noexcept
 {
+    if (size == 0)
+        return;
+#if defined(__GNUC__) || defined(__clang__)
+    // After the barrier the compiler must take the memory as read, so it cannot remove the memset.
+    std::memset(data, 0, size);
+    __asm__ __volatile__("" : : "r"(data) : "memory");
+#else
     volatile unsigned char* p = static_cast<volatile unsigned char*>(data);
     while (size--)
         *p++ = 0;
+#endif
 }
 
 bool equalConstantTime(const void* a, const void* b, std::size_t size) noexcept
