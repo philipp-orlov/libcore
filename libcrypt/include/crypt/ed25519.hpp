@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace crypt {
+namespace crypto {
 
 inline constexpr std::size_t kEd25519SeedBytes = 32;
 inline constexpr std::size_t kEd25519PublicBytes = 32;
@@ -36,4 +36,4 @@ private:
 bool ed25519Verify(const std::uint8_t* publicKey, const void* message, std::size_t size,
                    const std::uint8_t* signature) noexcept;
 
-}  // namespace crypt
+}  // namespace crypto

@@ -11,7 +11,7 @@
 #include <intrin.h>
 #endif
 
-namespace crypt::detail {
+namespace crypto::detail {
 
 using u8 = std::uint8_t;
 using u32 = std::uint32_t;
@@ -47,10 +47,11 @@ inline void storeLe64(u8* p, u64 v) noexcept
 
 /// An unsigned 128-bit number: the product of two 64-bit numbers, and sums of such products.
 #if defined(__SIZEOF_INT128__) && !defined(CRYPT_NO_INT128)
+__extension__ typedef unsigned __int128 U128;
 struct Wide
 {
-    unsigned __int128 v;
-    static Wide mul(u64 a, u64 b) noexcept { return {static_cast<unsigned __int128>(a) * b}; }
+    U128 v;
+    static Wide mul(u64 a, u64 b) noexcept { return {static_cast<U128>(a) * b}; }
     Wide& operator+=(Wide o) noexcept
     {
         v += o.v;
@@ -92,4 +93,4 @@ struct Wide
 /// `w` shifted right by `bits` (1 to 63); the result must fit 64 bits.
 inline u64 shiftRight(const Wide& w, unsigned bits) noexcept { return (w.low() >> bits) | (w.high() << (64 - bits)); }
 
-}  // namespace crypt::detail
+}  // namespace crypto::detail

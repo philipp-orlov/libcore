@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-namespace crypt {
+namespace crypto {
 
 void randomBytes(void* out, std::size_t size) noexcept
 {
@@ -62,4 +62,4 @@ bool equalConstantTime(const void* a, const void* b, std::size_t size) noexcept
     return detail::valueBarrier(diff) == 0;
 }
 
-}  // namespace crypt
+}  // namespace crypto

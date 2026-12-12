@@ -7,7 +7,7 @@
 
 #include "crypt_internal.hpp"
 
-namespace crypt::detail {
+namespace crypto::detail {
 
 struct Fe
 {
@@ -196,4 +196,4 @@ inline void feInvert(Fe& r, const Fe& z) noexcept
     feMul(r, t, z11);    // 2^255 - 21
 }
 
-}  // namespace crypt::detail
+}  // namespace crypto::detail

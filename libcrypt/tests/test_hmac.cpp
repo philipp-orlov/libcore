@@ -50,15 +50,15 @@ template <class Digest>
 std::string mac(const std::string& key, const std::string& message, const Digest& empty = Digest())
 {
     std::uint8_t out[64];
-    crypt::Hmac<Digest> whole(key.data(), key.size(), empty);
+    crypto::Hmac<Digest> whole(key.data(), key.size(), empty);
     whole.update(message.data(), message.size());
     whole.finish(out);
     const std::string result = hex(out, empty.digestBytes());
 
     // The same in two parts, through a copy.
-    crypt::Hmac<Digest> first(key.data(), key.size(), empty);
+    crypto::Hmac<Digest> first(key.data(), key.size(), empty);
     first.update(message.data(), message.size() / 2);
-    crypt::Hmac<Digest> second = first;
+    crypto::Hmac<Digest> second = first;
     second.update(message.data() + message.size() / 2, message.size() - message.size() / 2);
     second.finish(out);
     CHECK_EQ(hex(out, empty.digestBytes()), result);

@@ -11,21 +11,21 @@ TEST(randomBytesFill)
 {
     // 1024 bytes cross the 256-byte limit of getentropy. Each byte position must change between calls.
     std::uint8_t a[1024] = {}, b[1024] = {};
-    crypt::randomBytes(a, sizeof a);
-    crypt::randomBytes(b, sizeof b);
+    crypto::randomBytes(a, sizeof a);
+    crypto::randomBytes(b, sizeof b);
     CHECK(std::memcmp(a, b, sizeof a) != 0);
     for (std::size_t at = 0; at < sizeof a; at += 64) {
         std::uint8_t zero[64] = {};
         CHECK(std::memcmp(a + at, zero, 64) != 0);
     }
-    crypt::randomBytes(a, 0);
+    crypto::randomBytes(a, 0);
 }
 
 TEST(secureClearZeros)
 {
     std::uint8_t a[37];
     std::memset(a, 0xa5, sizeof a);
-    crypt::secureClear(a + 1, sizeof a - 2);
+    crypto::secureClear(a + 1, sizeof a - 2);
     CHECK_EQ(a[0], std::uint8_t(0xa5));
     CHECK_EQ(a[36], std::uint8_t(0xa5));
     for (std::size_t i = 1; i < 36; ++i)
@@ -35,13 +35,13 @@ TEST(secureClearZeros)
 TEST(equalConstantTimeCompares)
 {
     std::uint8_t a[32], b[32];
-    crypt::randomBytes(a, sizeof a);
+    crypto::randomBytes(a, sizeof a);
     std::memcpy(b, a, sizeof a);
-    CHECK(crypt::equalConstantTime(a, b, sizeof a));
-    CHECK(crypt::equalConstantTime(a, b, 0));
+    CHECK(crypto::equalConstantTime(a, b, sizeof a));
+    CHECK(crypto::equalConstantTime(a, b, 0));
     for (std::size_t i = 0; i < sizeof a; ++i) {
         b[i] ^= 0x80;
-        CHECK(!crypt::equalConstantTime(a, b, sizeof a));
+        CHECK(!crypto::equalConstantTime(a, b, sizeof a));
         b[i] ^= 0x80;
     }
 }

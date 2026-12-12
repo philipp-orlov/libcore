@@ -17,7 +17,7 @@ namespace {
 std::string dh(const char* scalar, const char* point)
 {
     std::uint8_t out[32];
-    CHECK(crypt::x25519(out, unhex(scalar).data(), unhex(point).data()));
+    CHECK(crypto::x25519(out, unhex(scalar).data(), unhex(point).data()));
     return hex(out, 32);
 }
 
@@ -38,7 +38,7 @@ TEST(rfc7748Iterated)
 {
     std::uint8_t k[32] = {9}, u[32] = {9}, next[32];
     for (int i = 1; i <= 1000; ++i) {
-        CHECK(crypt::x25519(next, k, u));
+        CHECK(crypto::x25519(next, k, u));
         std::memcpy(u, k, 32);
         std::memcpy(k, next, 32);
         if (i == 1)
@@ -52,12 +52,12 @@ TEST(rfc7748DiffieHellman)
     const auto a = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
     const auto b = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
     std::uint8_t pa[32], pb[32], sa[32], sb[32];
-    crypt::x25519Public(pa, a.data());
-    crypt::x25519Public(pb, b.data());
+    crypto::x25519Public(pa, a.data());
+    crypto::x25519Public(pb, b.data());
     CHECK_EQ(hex(pa, 32), std::string("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
     CHECK_EQ(hex(pb, 32), std::string("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"));
-    CHECK(crypt::x25519(sa, a.data(), pb));
-    CHECK(crypt::x25519(sb, b.data(), pa));
+    CHECK(crypto::x25519(sa, a.data(), pb));
+    CHECK(crypto::x25519(sb, b.data(), pa));
     CHECK_EQ(hex(sa, 32), std::string("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
     CHECK_EQ(hex(sb, 32), hex(sa, 32));
 }
@@ -73,7 +73,7 @@ TEST(lowOrderPointFails)
     const auto k = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
     for (const char* point : points) {
         std::uint8_t out[32];
-        CHECK(!crypt::x25519(out, k.data(), unhex(point).data()));
+        CHECK(!crypto::x25519(out, k.data(), unhex(point).data()));
     }
 }
 

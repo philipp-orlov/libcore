@@ -9,7 +9,7 @@
 #include "field25519.hpp"
 #include "hash/digests.hpp"
 
-namespace crypt {
+namespace crypto {
 
 using namespace detail;
 
@@ -343,4 +343,4 @@ bool ed25519Verify(const std::uint8_t* publicKey, const void* message, std::size
     return equalConstantTime(check, signature, 32);
 }
 
-}  // namespace crypt
+}  // namespace crypto

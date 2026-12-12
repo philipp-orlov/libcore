@@ -9,7 +9,7 @@
 #include "crypt/random.hpp"
 #include "field25519.hpp"
 
-namespace crypt {
+namespace crypto {
 
 using namespace detail;
 
@@ -76,4 +76,4 @@ void x25519Public(std::uint8_t* publicKey, const std::uint8_t* privateKey) noexc
     x25519(publicKey, privateKey, kBase);  // never zero: the base point has prime order
 }
 
-}  // namespace crypt
+}  // namespace crypto

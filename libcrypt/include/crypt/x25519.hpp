@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace crypt {
+namespace crypto {
 
 inline constexpr std::size_t kX25519Bytes = 32;  ///< the size of a private key, a public key and a shared secret
 
@@ -18,4 +18,4 @@ void x25519Public(std::uint8_t* publicKey, const std::uint8_t* privateKey) noexc
 /// the peer sent a point of low order, and the caller must end the key exchange.
 bool x25519(std::uint8_t* shared, const std::uint8_t* privateKey, const std::uint8_t* peerPublic) noexcept;
 
-}  // namespace crypt
+}  // namespace crypto

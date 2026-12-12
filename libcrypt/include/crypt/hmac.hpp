@@ -10,10 +10,10 @@
 
 #include "crypt/random.hpp"
 
-namespace crypt {
+namespace crypto {
 
 /// The HMAC of one message. A copy continues from the same state. The object clears its key state at its end.
-///   crypt::Hmac<hash::Sha256> mac(key, keySize);
+///   crypto::Hmac<hash::Sha256> mac(key, keySize);
 ///   mac.update(data, size);
 ///   mac.finish(out);  // 32 bytes
 template <class Digest>
@@ -62,4 +62,4 @@ private:
     Digest inner_, outer_;
 };
 
-}  // namespace crypt
+}  // namespace crypto

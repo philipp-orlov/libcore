@@ -45,36 +45,36 @@ TEST(rfc8032Vectors)
 {
     for (const Vector& v : kVectors) {
         const Bytes message = unhex(v.message);
-        const crypt::Ed25519Key key(unhex(v.seed).data());
+        const crypto::Ed25519Key key(unhex(v.seed).data());
         CHECK_EQ(hex(key.publicKey(), 32), std::string(v.publicKey));
         std::uint8_t signature[64];
         key.sign(signature, message.data(), message.size());
         CHECK_EQ(hex(signature, 64), std::string(v.signature));
-        CHECK(crypt::ed25519Verify(key.publicKey(), message.data(), message.size(), signature));
+        CHECK(crypto::ed25519Verify(key.publicKey(), message.data(), message.size(), signature));
     }
 }
 
 TEST(changedInputFails)
 {
     std::uint8_t seed[32], message[100], signature[64];
-    crypt::randomBytes(seed, sizeof seed);
-    crypt::randomBytes(message, sizeof message);
-    const crypt::Ed25519Key key(seed);
-    const crypt::Ed25519Key copy = key;
+    crypto::randomBytes(seed, sizeof seed);
+    crypto::randomBytes(message, sizeof message);
+    const crypto::Ed25519Key key(seed);
+    const crypto::Ed25519Key copy = key;
     copy.sign(signature, message, sizeof message);
-    CHECK(crypt::ed25519Verify(key.publicKey(), message, sizeof message, signature));
+    CHECK(crypto::ed25519Verify(key.publicKey(), message, sizeof message, signature));
     for (std::size_t i = 0; i < 64; ++i) {
         signature[i] ^= 1;
-        CHECK(!crypt::ed25519Verify(key.publicKey(), message, sizeof message, signature));
+        CHECK(!crypto::ed25519Verify(key.publicKey(), message, sizeof message, signature));
         signature[i] ^= 1;
     }
     message[50] ^= 1;
-    CHECK(!crypt::ed25519Verify(key.publicKey(), message, sizeof message, signature));
+    CHECK(!crypto::ed25519Verify(key.publicKey(), message, sizeof message, signature));
     message[50] ^= 1;
     std::uint8_t other[32];
     std::memcpy(other, key.publicKey(), 32);
     other[0] ^= 1;
-    CHECK(!crypt::ed25519Verify(other, message, sizeof message, signature));
+    CHECK(!crypto::ed25519Verify(other, message, sizeof message, signature));
 }
 
 TEST(scalarNotBelowOrderFails)
@@ -90,10 +90,10 @@ TEST(scalarNotBelowOrderFails)
         carry = sum >> 8;
     }
     CHECK_EQ(carry, 0u);
-    CHECK(!crypt::ed25519Verify(publicKey.data(), message.data(), message.size(), signature.data()));
+    CHECK(!crypto::ed25519Verify(publicKey.data(), message.data(), message.size(), signature.data()));
     // S = L, with any R.
     std::memcpy(signature.data() + 32, order.data(), 32);
-    CHECK(!crypt::ed25519Verify(publicKey.data(), message.data(), message.size(), signature.data()));
+    CHECK(!crypto::ed25519Verify(publicKey.data(), message.data(), message.size(), signature.data()));
 }
 
 TEST(badPublicKeyFails)
@@ -105,7 +105,7 @@ TEST(badPublicKeyFails)
                           "0100000000000000000000000000000000000000000000000000000000000080",
                           "0200000000000000000000000000000000000000000000000000000000000000"};
     for (const char* key : keys)
-        CHECK(!crypt::ed25519Verify(unhex(key).data(), nullptr, 0, signature.data()));
+        CHECK(!crypto::ed25519Verify(unhex(key).data(), nullptr, 0, signature.data()));
 }
 
 int main() { return tst::runAll("crypt_ed25519"); }

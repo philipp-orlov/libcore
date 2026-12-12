@@ -72,10 +72,10 @@ void runHmac(const std::string& directory, const char* file)
         const Bytes key = field(test, "key"), message = field(test, "msg"), tag = field(test, "tag");
         const std::size_t tagBytes = std::size_t(group.find("tagSize")->asInt() / 8);
         std::uint8_t out[64];
-        crypt::Hmac<Digest> mac(key.data(), key.size());
+        crypto::Hmac<Digest> mac(key.data(), key.size());
         mac.update(message.data(), message.size());
         mac.finish(out);
-        return tag.size() == tagBytes && crypt::equalConstantTime(out, tag.data(), tagBytes);
+        return tag.size() == tagBytes && crypto::equalConstantTime(out, tag.data(), tagBytes);
     });
 }
 
@@ -94,7 +94,7 @@ int main(int argc, char** argv)
         if (publicKey.size() != 32 || privateKey.size() != 32)
             return false;
         std::uint8_t out[32];
-        const bool passed = crypt::x25519(out, privateKey.data(), publicKey.data());
+        const bool passed = crypto::x25519(out, privateKey.data(), publicKey.data());
         // A low-order point gives the all-zero secret: the function fails, and the bytes must still be right.
         wrong = shared != Bytes(out, out + 32);
         return passed;
@@ -104,7 +104,7 @@ int main(int argc, char** argv)
         const Bytes publicKey = field(*group.find("publicKey"), "pk"), message = field(test, "msg");
         const Bytes signature = field(test, "sig");
         return publicKey.size() == 32 && signature.size() == 64 &&
-               crypt::ed25519Verify(publicKey.data(), message.data(), message.size(), signature.data());
+               crypto::ed25519Verify(publicKey.data(), message.data(), message.size(), signature.data());
     });
 
     runFile(directory, "chacha20_poly1305_test.json", [](const Json&, const Json& test, bool& wrong) {
@@ -113,13 +113,13 @@ int main(int argc, char** argv)
         if (key.size() != 32 || nonce.size() != 12 || tag.size() != 16)
             return false;
         Bytes out(cipher.size() + 1);
-        if (!crypt::chachaPolyOpen(out.data(), key.data(), nonce.data(), associated.data(), associated.size(),
+        if (!crypto::chachaPolyOpen(out.data(), key.data(), nonce.data(), associated.data(), associated.size(),
                                    cipher.data(), cipher.size(), tag.data()))
             return false;
         out.pop_back();
         std::uint8_t sealedTag[16];
         Bytes sealed(message.size() + 1);
-        crypt::chachaPolySeal(sealed.data(), sealedTag, key.data(), nonce.data(), associated.data(), associated.size(),
+        crypto::chachaPolySeal(sealed.data(), sealedTag, key.data(), nonce.data(), associated.data(), associated.size(),
                               message.data(), message.size());
         sealed.pop_back();
         wrong = out != message || sealed != cipher || Bytes(sealedTag, sealedTag + 16) != tag;

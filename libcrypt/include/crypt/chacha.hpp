@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace crypt {
+namespace crypto {
 
 /// The ChaCha20 stream. `crypt` continues the stream from call to call; a copy continues from the same place.
 class ChaCha20
@@ -87,4 +87,4 @@ private:
     std::uint8_t key_[64];
 };
 
-}  // namespace crypt
+}  // namespace crypto

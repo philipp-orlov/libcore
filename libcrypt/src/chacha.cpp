@@ -8,7 +8,7 @@
 #include "crypt/random.hpp"
 #include "crypt_internal.hpp"
 
-namespace crypt {
+namespace crypto {
 
 using namespace detail;
 
@@ -356,4 +356,4 @@ bool SshChaChaPoly::open(std::uint8_t* out, const std::uint8_t* packet, std::siz
     return true;
 }
 
-}  // namespace crypt
+}  // namespace crypto

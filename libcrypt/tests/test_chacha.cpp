@@ -35,7 +35,7 @@ TEST(chachaBlockRfc8439)
     // Section 2.3.2.
     const Bytes key = counting(32), nonce = unhex("000000090000004a00000000");
     std::uint8_t block[64] = {};
-    crypt::ChaCha20 stream(key.data(), nonce.data(), 1);
+    crypto::ChaCha20 stream(key.data(), nonce.data(), 1);
     stream.crypt(block, block, 64);
     CHECK_EQ(hex(block, 64), std::string("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e"
                                          "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"));
@@ -50,11 +50,11 @@ TEST(chachaStreamRfc8439)
                                  "818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d";
     const auto* plain = reinterpret_cast<const std::uint8_t*>(kSunscreen.data());
     Bytes out(kSunscreen.size());
-    crypt::ChaCha20 whole(key.data(), nonce.data(), 1);
+    crypto::ChaCha20 whole(key.data(), nonce.data(), 1);
     whole.crypt(out.data(), plain, out.size());
     CHECK_EQ(hex(out), expected);
     for (std::size_t piece = 1; piece < 70; ++piece) {
-        crypt::ChaCha20 stream(key.data(), nonce.data(), 1);
+        crypto::ChaCha20 stream(key.data(), nonce.data(), 1);
         for (std::size_t at = 0; at < out.size(); at += piece)
             stream.crypt(out.data() + at, plain + at, std::min(piece, out.size() - at));
         CHECK_EQ(hex(out), expected);
@@ -67,7 +67,7 @@ TEST(poly1305Rfc8439)
     const Bytes key = unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
     const std::string message = "Cryptographic Forum Research Group";
     for (std::size_t piece = 1; piece <= message.size(); ++piece) {
-        crypt::Poly1305 mac(key.data());
+        crypto::Poly1305 mac(key.data());
         for (std::size_t at = 0; at < message.size(); at += piece)
             mac.update(message.data() + at, std::min(piece, message.size() - at));
         std::uint8_t tag[16];
@@ -95,7 +95,7 @@ TEST(poly1305Reduction)
         Bytes key = unhex(row.r);
         key.resize(32);
         const Bytes message = unhex(row.message);
-        crypt::Poly1305 mac(key.data());
+        crypto::Poly1305 mac(key.data());
         mac.update(message.data(), message.size());
         std::uint8_t tag[16];
         mac.finish(tag);
@@ -114,25 +114,25 @@ TEST(aeadRfc8439)
     const auto* plain = reinterpret_cast<const std::uint8_t*>(kSunscreen.data());
     Bytes cipher(kSunscreen.size()), back(kSunscreen.size());
     std::uint8_t tag[16];
-    crypt::chachaPolySeal(cipher.data(), tag, key.data(), nonce.data(), associated.data(), associated.size(), plain,
+    crypto::chachaPolySeal(cipher.data(), tag, key.data(), nonce.data(), associated.data(), associated.size(), plain,
                           cipher.size());
     CHECK_EQ(hex(cipher), expected);
     CHECK_EQ(hex(tag, 16), std::string("1ae10b594f09e26a7e902ecbd0600691"));
-    CHECK(crypt::chachaPolyOpen(back.data(), key.data(), nonce.data(), associated.data(), associated.size(),
+    CHECK(crypto::chachaPolyOpen(back.data(), key.data(), nonce.data(), associated.data(), associated.size(),
                                 cipher.data(), cipher.size(), tag));
     CHECK(std::memcmp(back.data(), plain, back.size()) == 0);
 
     // A changed tag, ciphertext or associated byte fails, and the output stays as it was.
     Bytes untouched(kSunscreen.size(), 0xee);
     tag[3] ^= 0x10;
-    CHECK(!crypt::chachaPolyOpen(untouched.data(), key.data(), nonce.data(), associated.data(), associated.size(),
+    CHECK(!crypto::chachaPolyOpen(untouched.data(), key.data(), nonce.data(), associated.data(), associated.size(),
                                  cipher.data(), cipher.size(), tag));
     tag[3] ^= 0x10;
     cipher[7] ^= 1;
-    CHECK(!crypt::chachaPolyOpen(untouched.data(), key.data(), nonce.data(), associated.data(), associated.size(),
+    CHECK(!crypto::chachaPolyOpen(untouched.data(), key.data(), nonce.data(), associated.data(), associated.size(),
                                  cipher.data(), cipher.size(), tag));
     cipher[7] ^= 1;
-    CHECK(!crypt::chachaPolyOpen(untouched.data(), key.data(), nonce.data(), associated.data(), associated.size() - 1,
+    CHECK(!crypto::chachaPolyOpen(untouched.data(), key.data(), nonce.data(), associated.data(), associated.size() - 1,
                                  cipher.data(), cipher.size(), tag));
     CHECK(untouched == Bytes(kSunscreen.size(), 0xee));
 }
@@ -148,7 +148,7 @@ TEST(sshForm)
     const Bytes plain = packet;
     packet.resize(104 + 16);
 
-    const crypt::SshChaChaPoly cipher(key.data());
+    const crypto::SshChaChaPoly cipher(key.data());
     cipher.seal(packet.data(), packet.data(), 104, sequence);
     CHECK_EQ(hex(packet.data(), 104), std::string("b985fa942135a499e491b4f477492a30b2f027ac569a21e43726b521ee82db930ca3db3b4999a3128522e37cecf77231"
                                               "be99c2ccb8e4793941736226deb376a9f427c5dcf4327889b8751fcb6085cdc377ac9efaea698b4bd9530556d91bd2b4"
