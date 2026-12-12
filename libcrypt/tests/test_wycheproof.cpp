@@ -14,6 +14,8 @@
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
 #include "crypt/hmac.hpp"
+#include "crypt/p256.hpp"
+#include "crypt/rsa.hpp"
 #include "crypt/x25519.hpp"
 #include "crypt_test.hpp"
 #include "hash/digests.hpp"
@@ -89,6 +91,51 @@ void runHmac(const std::string& directory, const char* file)
 
 }  // namespace
 
+/// Reads the two numbers of an ECDSA signature in DER: SEQUENCE { INTEGER r, INTEGER s }. Strict: each length in its
+/// shortest form, each number positive and in its shortest form, and no byte after the sequence.
+bool readDerSignature(const Bytes& der, Bytes& r, Bytes& s)
+{
+    std::size_t at = 0;
+    const auto length = [&](std::size_t& out) {
+        if (at >= der.size())
+            return false;
+        out = der[at++];
+        if (out == 0x81) {
+            if (at >= der.size() || der[at] < 0x80)
+                return false;
+            out = der[at++];
+        } else if (out >= 0x80) {
+            return false;
+        }
+        return out <= der.size() - at;
+    };
+    const auto integer = [&](Bytes& out) {
+        std::size_t size = 0;
+        if (at >= der.size() || der[at++] != 0x02 || !length(size) || size == 0)
+            return false;
+        out.assign(der.begin() + std::ptrdiff_t(at), der.begin() + std::ptrdiff_t(at + size));
+        at += size;
+        if (out[0] & 0x80)
+            return false;
+        return !(size > 1 && out[0] == 0 && !(out[1] & 0x80));
+    };
+    std::size_t size = 0;
+    if (der.empty() || der[at++] != 0x30 || !length(size) || size != der.size() - at)
+        return false;
+    return integer(r) && integer(s) && at == der.size();
+}
+
+void runRsa(const std::string& directory, const char* file, crypto::RsaDigest digest)
+{
+    runFile(directory, file, [digest](const Json& group, const Json& test, bool&) {
+        const Json& key = *group.find("publicKey");
+        const Bytes modulus = field(key, "modulus"), exponent = field(key, "publicExponent");
+        const Bytes message = field(test, "msg"), signature = field(test, "sig");
+        return crypto::rsaVerify(modulus.data(), modulus.size(), exponent.data(), exponent.size(), digest,
+                                 message.data(), message.size(), signature.data(), signature.size());
+    });
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 2) {
@@ -133,6 +180,23 @@ int main(int argc, char** argv)
             wrong = plain != message || sealed != cipher || sealedTag != tag;
             return true;
         });
+    }
+    runFile(directory, "ecdsa_secp256r1_sha256_test.json", [](const Json& group, const Json& test, bool&) {
+        const Bytes publicKey = field(*group.find("publicKey"), "uncompressed"), message = field(test, "msg");
+        Bytes r, s;
+        return publicKey.size() == 65 && readDerSignature(field(test, "sig"), r, s) &&
+               crypto::p256Verify(publicKey.data(), message.data(), message.size(), r.data(), r.size(), s.data(), s.size());
+    });
+    runFile(directory, "ecdsa_secp256r1_sha256_p1363_test.json", [](const Json& group, const Json& test, bool&) {
+        const Bytes publicKey = field(*group.find("publicKey"), "uncompressed"), message = field(test, "msg");
+        const Bytes signature = field(test, "sig");
+        return publicKey.size() == 65 && signature.size() == 64 &&
+               crypto::p256Verify(publicKey.data(), message.data(), message.size(), signature.data(), 32,
+                                  signature.data() + 32, 32);
+    });
+    for (const char* bits : {"2048", "3072", "4096", "8192"}) {
+        runRsa(directory, ("rsa_signature_" + std::string(bits) + "_sha256_test.json").c_str(), crypto::RsaDigest::Sha256);
+        runRsa(directory, ("rsa_signature_" + std::string(bits) + "_sha512_test.json").c_str(), crypto::RsaDigest::Sha512);
     }
     runFile(directory, "chacha20_poly1305_test.json", [](const Json&, const Json& test, bool& wrong) {
         const Bytes key = field(test, "key"), nonce = field(test, "iv"), associated = field(test, "aad");
