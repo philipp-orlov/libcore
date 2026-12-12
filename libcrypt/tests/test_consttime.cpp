@@ -1,0 +1,105 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+// The constant-time test (the ctgrind method). Each secret is marked as undefined for Valgrind's memcheck. Memcheck
+// then reports each branch and each memory address that depends on a secret. Run under
+//   valgrind --error-exitcode=1 crypt_test_consttime
+// A result becomes public (defined) before the test looks at it. Without Valgrind the program only runs the code.
+#include <cstdint>
+#include <cstring>
+
+#include <valgrind/memcheck.h>
+
+#include "crypt/chacha.hpp"
+#include "crypt/ed25519.hpp"
+#include "crypt/hmac.hpp"
+#include "crypt/random.hpp"
+#include "crypt/x25519.hpp"
+#include "hash/digests.hpp"
+#include "mini_test.hpp"
+
+namespace {
+
+template <class T, std::size_t N>
+void secret(T (&bytes)[N])
+{
+    crypto::randomBytes(bytes, sizeof bytes);
+    VALGRIND_MAKE_MEM_UNDEFINED(bytes, sizeof bytes);
+}
+
+template <class T>
+void makePublic(T& value)
+{
+    VALGRIND_MAKE_MEM_DEFINED(&value, sizeof value);
+}
+
+}  // namespace
+
+TEST(x25519)
+{
+    std::uint8_t privateKey[32], publicKey[32], peer[32], shared[32];
+    crypto::randomBytes(peer, sizeof peer);
+    secret(privateKey);
+    crypto::x25519Public(publicKey, privateKey);
+    bool ok = crypto::x25519(shared, privateKey, peer);
+    makePublic(ok);
+    makePublic(publicKey);
+    makePublic(shared);
+    CHECK(ok);
+}
+
+TEST(ed25519Sign)
+{
+    std::uint8_t seed[32], message[200], signature[64];
+    crypto::randomBytes(message, sizeof message);
+    secret(seed);
+    crypto::Ed25519Key key(seed);
+    // The public key is public, but the object keeps it beside its secrets: tell memcheck.
+    VALGRIND_MAKE_MEM_DEFINED(key.publicKey(), 32);
+    key.sign(signature, message, sizeof message);
+    makePublic(signature);
+    CHECK(crypto::ed25519Verify(key.publicKey(), message, sizeof message, signature));
+}
+
+TEST(chachaPoly)
+{
+    std::uint8_t key[32], sshKey[64], nonce[12] = {1, 2, 3}, data[300], out[300 + 16], tag[16];
+    crypto::randomBytes(data, sizeof data);
+    secret(key);
+    secret(sshKey);
+    VALGRIND_MAKE_MEM_UNDEFINED(data, sizeof data);  // the plaintext is secret too
+
+    crypto::chachaPolySeal(out, tag, key, nonce, nonce, sizeof nonce, data, sizeof data);
+    crypto::Poly1305 mac(key);
+    mac.update(data, 100);
+    mac.update(data + 100, 77);
+    mac.finish(tag);
+
+    const crypto::SshChaChaPoly cipher(sshKey);
+    cipher.seal(out, data, sizeof data, 7);
+    std::uint8_t length[4];
+    cipher.cryptLength(length, out, 7);
+    makePublic(out);
+    makePublic(tag);
+    makePublic(length);
+}
+
+TEST(hmacAndCompare)
+{
+    std::uint8_t key[80], other[80], message[150], out[64];
+    crypto::randomBytes(message, sizeof message);
+    secret(key);
+    secret(other);
+    crypto::Hmac<hash::Sha256> mac256(key, sizeof key);
+    mac256.update(message, sizeof message);
+    mac256.finish(out);
+    crypto::Hmac<hash::Sha512> mac512(key, sizeof key);
+    mac512.update(message, sizeof message);
+    mac512.finish(out);
+    bool equal = crypto::equalConstantTime(key, other, sizeof key);
+    makePublic(equal);
+    makePublic(out);
+    CHECK(!equal);
+}
+
+int main() { return tst::runAll("crypt_consttime"); }

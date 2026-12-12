@@ -22,6 +22,18 @@ if(CORE_BUILD_TESTS)
     add_executable(crypt_test_wycheproof tests/test_wycheproof.cpp)
     target_link_libraries(crypt_test_wycheproof PRIVATE core::crypt core::json)
     core_target_defaults(crypt_test_wycheproof)
+    # The constant-time test needs Valgrind: its header to mark the secrets, and the program to run the test.
+    find_program(CRYPT_VALGRIND valgrind)
+    find_path(CRYPT_VALGRIND_INCLUDE valgrind/memcheck.h)
+    if(CRYPT_VALGRIND AND CRYPT_VALGRIND_INCLUDE AND NOT CORE_SANITIZE)
+        add_executable(crypt_test_consttime tests/test_consttime.cpp)
+        target_link_libraries(crypt_test_consttime PRIVATE core::crypt)
+        target_include_directories(crypt_test_consttime PRIVATE ${CMAKE_SOURCE_DIR}/libbase/tests ${CRYPT_VALGRIND_INCLUDE})
+        core_target_defaults(crypt_test_consttime)
+        add_test(NAME crypt_consttime
+                 COMMAND ${CRYPT_VALGRIND} --quiet --error-exitcode=1 $<TARGET_FILE:crypt_test_consttime>)
+    endif()
+
     if(CRYPT_WYCHEPROOF_DIR)
         add_test(NAME crypt_wycheproof COMMAND crypt_test_wycheproof ${CRYPT_WYCHEPROOF_DIR})
     endif()
