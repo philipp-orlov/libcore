@@ -61,6 +61,8 @@ inline void storeLe64(std::uint8_t* p, std::uint64_t v)
 template <std::size_t Block, class Compress>
 void feed(std::uint8_t* pending, std::uint64_t& bytes, const void* data, std::size_t size, Compress compress)
 {
+    if (size == 0)
+        return;  // `data` can be null then, and memcpy must not get a null pointer
     const auto* p = static_cast<const std::uint8_t*>(data);
     std::size_t have = std::size_t(bytes % Block);
     bytes += size;
