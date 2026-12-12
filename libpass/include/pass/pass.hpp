@@ -3,7 +3,7 @@
 
 // libpass: password hashing with no library of its own underneath. Argon2 (RFC 9106: Argon2d, Argon2i, Argon2id,
 // version 1.3) with its PHC string ($argon2id$v=19$m=...,t=...,p=...$salt$hash), bcrypt ($2b$ and the $2a$ and
-// $2y$ it reads), and BLAKE2b, which Argon2 is built on. Each call allocates only Argon2's memory, for its length.
+// $2y$ it reads), bcrypt_pbkdf, and BLAKE2b, which Argon2 is built on. Each call allocates only Argon2's memory, for its length.
 // Verification compares in constant time.
 #pragma once
 
@@ -46,6 +46,11 @@ bool argon2Verify(std::string_view password, std::string_view encoded);
 std::string bcrypt(std::string_view password, unsigned cost, std::string_view salt16);
 /// Whether `encoded` ($2a$, $2b$ or $2y$) is the bcrypt hash of `password`.
 bool bcryptVerify(std::string_view password, std::string_view encoded);
+
+/// bcrypt_pbkdf of OpenBSD: OpenSSH makes the key and the IV of an encrypted private key file with it. `keyLength`
+/// bytes (1 to 1024) from the password and the salt, with `rounds` rounds (1 or more; OpenSSH writes 16 or 24).
+/// Throws std::invalid_argument for an empty password, an empty salt or a value out of range.
+std::string bcryptPbkdf(std::string_view password, std::string_view salt, std::size_t keyLength, unsigned rounds);
 
 /// Equal contents, in a time that depends on the length only.
 bool constantTimeEqual(std::string_view a, std::string_view b) noexcept;

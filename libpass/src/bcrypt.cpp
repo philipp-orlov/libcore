@@ -6,6 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "hash/digests.hpp"
 #include "pass/pass.hpp"
 
 namespace pass {
@@ -186,7 +187,81 @@ std::string hashWith(std::string_view password, unsigned cost, const std::uint8_
     return head + encode(salt, 16) + encode(out, 23);
 }
 
+/// The hash step of bcrypt_pbkdf: the bcrypt schedule with 64 rounds on two SHA-512 digests, then
+/// "OxychromaticBlowfishSwatDynamite" encrypted 64 times. `out` gets 32 bytes, each word with its low byte first.
+void pbkdfHash(const std::uint8_t* passDigest, const std::uint8_t* saltDigest, std::uint8_t* out)
+{
+    Blowfish bf;
+    std::memcpy(bf.p, kInitP, sizeof bf.p);
+    std::memcpy(bf.s, kInitS, sizeof bf.s);
+    expandState(bf, saltDigest, 64, passDigest, 64);
+    for (int i = 0; i < 64; ++i) {
+        expandState(bf, nullptr, 0, saltDigest, 64);
+        expandState(bf, nullptr, 0, passDigest, 64);
+    }
+    std::uint32_t text[8];
+    const char* magic = "OxychromaticBlowfishSwatDynamite";
+    std::size_t at = 0;
+    for (std::uint32_t& w : text)
+        w = streamWord(reinterpret_cast<const std::uint8_t*>(magic), 32, at);
+    for (int n = 0; n < 64; ++n)
+        for (int i = 0; i < 8; i += 2)
+            bf.encipher(text[i], text[i + 1]);
+    for (int i = 0; i < 8; ++i)
+        for (int b = 0; b < 4; ++b)
+            out[4 * i + b] = std::uint8_t(text[i] >> (8 * b));
+    std::memset(&bf, 0, sizeof bf);
+    std::memset(text, 0, sizeof text);
+}
+
 }  // namespace
+
+std::string bcryptPbkdf(std::string_view password, std::string_view salt, std::size_t keyLength, unsigned rounds)
+{
+    if (password.empty() || salt.empty() || salt.size() > (1u << 20) || keyLength == 0 || keyLength > 1024 || rounds == 0)
+        throw std::invalid_argument("bcryptPbkdf: a password, a salt, 1 to 1024 key bytes and 1 round or more");
+    std::uint8_t passDigest[64], saltDigest[64], block[32], sum[32];
+    hash::Sha512 passHash;
+    passHash.update(password.data(), password.size());
+    passHash.finish(passDigest);
+
+    // Each block of 32 bytes gives one byte to each stride of the key, so no part of the key comes from one block.
+    std::string key(keyLength, '\0');
+    const std::size_t stride = (keyLength + 31) / 32;
+    std::size_t amount = (keyLength + stride - 1) / stride, left = keyLength;
+    for (std::uint32_t count = 1; left > 0; ++count) {
+        const std::uint8_t counter[4] = {std::uint8_t(count >> 24), std::uint8_t(count >> 16), std::uint8_t(count >> 8), std::uint8_t(count)};
+        hash::Sha512 saltHash;
+        saltHash.update(salt.data(), salt.size());
+        saltHash.update(counter, 4);
+        saltHash.finish(saltDigest);
+        pbkdfHash(passDigest, saltDigest, block);
+        std::memcpy(sum, block, sizeof sum);
+        for (unsigned round = 1; round < rounds; ++round) {
+            hash::Sha512 next;
+            next.update(block, sizeof block);
+            next.finish(saltDigest);
+            pbkdfHash(passDigest, saltDigest, block);
+            for (int i = 0; i < 32; ++i)
+                sum[i] ^= block[i];
+        }
+        if (amount > left)
+            amount = left;
+        std::size_t i = 0;
+        for (; i < amount; ++i) {
+            const std::size_t at = i * stride + (count - 1);
+            if (at >= keyLength)
+                break;
+            key[at] = char(sum[i]);
+        }
+        left -= i;
+    }
+    std::memset(passDigest, 0, sizeof passDigest);
+    std::memset(saltDigest, 0, sizeof saltDigest);
+    std::memset(block, 0, sizeof block);
+    std::memset(sum, 0, sizeof sum);
+    return key;
+}
 
 std::string bcrypt(std::string_view password, unsigned cost, std::string_view salt16)
 {
