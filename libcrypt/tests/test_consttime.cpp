@@ -13,6 +13,7 @@
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
 #include "crypt/hmac.hpp"
+#include "crypt/mlkem.hpp"
 #include "crypt/random.hpp"
 #include "crypt/x25519.hpp"
 #include "hash/digests.hpp"
@@ -100,6 +101,35 @@ TEST(hmacAndCompare)
     makePublic(equal);
     makePublic(out);
     CHECK(!equal);
+}
+
+TEST(mlkem)
+{
+    static std::uint8_t publicKey[crypto::kMlkem768PublicBytes], secretKey[crypto::kMlkem768SecretBytes];
+    static std::uint8_t cipher[crypto::kMlkem768CipherBytes];
+    std::uint8_t seed[crypto::kMlkemSeedBytes], message[crypto::kMlkemMessageBytes], shared[32], other[32];
+    secret(seed);
+    bool ok = crypto::mlkem768KeyFromSeed(publicKey, secretKey, seed);
+    makePublic(ok);
+    CHECK(ok);
+    // The public key is public, also its copy and its hash in the secret key. The other parts stay secret.
+    makePublic(publicKey);
+    VALGRIND_MAKE_MEM_DEFINED(secretKey + 1152, crypto::kMlkem768PublicBytes + 32);
+
+    secret(message);
+    ok = crypto::mlkem768EncapsulateWith(cipher, shared, publicKey, message);
+    makePublic(ok);
+    makePublic(cipher);  // the ciphertext goes to the peer
+    CHECK(ok);
+    ok = crypto::mlkem768Decapsulate(other, secretKey, cipher);
+    makePublic(ok);
+    // A ciphertext that the key refuses: the time must not tell.
+    cipher[5] ^= 1;
+    ok = ok && crypto::mlkem768Decapsulate(other, secretKey, cipher);
+    makePublic(ok);
+    makePublic(shared);
+    makePublic(other);
+    CHECK(ok);
 }
 
 int main() { return tst::runAll("crypt_consttime"); }

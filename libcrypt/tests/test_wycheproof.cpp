@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// Runs the Wycheproof test vectors (C2SP/wycheproof, testvectors_v1) from the directory in argv[1].
+// Runs the Wycheproof test vectors (C2SP/wycheproof, testvectors_v1) from the directory in argv[1], and the ML-KEM
+// vectors of the NIST ACVP server (usnistgov/ACVP-Server) from the same directory.
 // tools/fetch_wycheproof.sh downloads them. A "valid" vector must pass, an "invalid" vector must fail, and an
 // "acceptable" vector can do one or the other; when it passes, its result must be the one of the file.
 #include <cstdio>
@@ -14,7 +15,10 @@
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
 #include "crypt/hmac.hpp"
+#include "crypt/mlkem.hpp"
 #include "crypt/p256.hpp"
+#include "crypt/p384.hpp"
+#include "crypt/p521.hpp"
 #include "crypt/rsa.hpp"
 #include "crypt/x25519.hpp"
 #include "crypt_test.hpp"
@@ -136,6 +140,123 @@ void runRsa(const std::string& directory, const char* file, crypto::RsaDigest di
     });
 }
 
+/// The Wycheproof files of ML-KEM-768. A file has groups for other parameter sets too.
+void runMlkem(const std::string& directory)
+{
+    using namespace crypto;
+    const auto is768 = [](const Json& group) {
+        notInLibrary = group.find("parameterSet")->asString() != "ML-KEM-768";
+        return !notInLibrary;
+    };
+    runFile(directory, "mlkem_768_keygen_seed_test.json", [&](const Json& group, const Json& test, bool& wrong) {
+        const Bytes seed = field(test, "seed");
+        if (!is768(group) || seed.size() != kMlkemSeedBytes)
+            return false;
+        Bytes publicKey(kMlkem768PublicBytes), secretKey(kMlkem768SecretBytes);
+        if (!mlkem768KeyFromSeed(publicKey.data(), secretKey.data(), seed.data()))
+            return false;
+        wrong = publicKey != field(test, "ek") || secretKey != field(test, "dk");
+        return true;
+    });
+    runFile(directory, "mlkem_768_encaps_test.json", [&](const Json& group, const Json& test, bool& wrong) {
+        const Bytes publicKey = field(test, "ek"), message = field(test, "m");
+        if (!is768(group) || publicKey.size() != kMlkem768PublicBytes || message.size() != kMlkemMessageBytes)
+            return false;
+        Bytes cipher(kMlkem768CipherBytes), shared(kMlkemSharedBytes);
+        if (!mlkem768EncapsulateWith(cipher.data(), shared.data(), publicKey.data(), message.data()))
+            return false;
+        wrong = cipher != field(test, "c") || shared != field(test, "K");
+        return true;
+    });
+    // The key from a seed, then the decapsulation of the ciphertext.
+    runFile(directory, "mlkem_768_test.json", [&](const Json& group, const Json& test, bool& wrong) {
+        const Bytes seed = field(test, "seed"), cipher = field(test, "c");
+        if (!is768(group) || seed.size() != kMlkemSeedBytes || cipher.size() != kMlkem768CipherBytes)
+            return false;
+        Bytes publicKey(kMlkem768PublicBytes), secretKey(kMlkem768SecretBytes), shared(kMlkemSharedBytes);
+        if (!mlkem768KeyFromSeed(publicKey.data(), secretKey.data(), seed.data()) ||
+            !mlkem768Decapsulate(shared.data(), secretKey.data(), cipher.data()))
+            return false;
+        wrong = publicKey != field(test, "ek") || shared != field(test, "K");
+        return true;
+    });
+    // A decapsulation key as bytes: the length check is here, the hash check is in the library.
+    runFile(directory, "mlkem_768_semi_expanded_decaps_test.json", [&](const Json& group, const Json& test, bool& wrong) {
+        const Bytes secretKey = field(test, "dk"), cipher = field(test, "c");
+        if (!is768(group) || secretKey.size() != kMlkem768SecretBytes || cipher.size() != kMlkem768CipherBytes)
+            return false;
+        Bytes shared(kMlkemSharedBytes);
+        if (!mlkem768Decapsulate(shared.data(), secretKey.data(), cipher.data()))
+            return false;
+        wrong = shared != field(test, "K");
+        return true;
+    });
+}
+
+/// The ML-KEM-768 groups of the ACVP files for FIPS 203 (internalProjection.json of ML-KEM-keyGen-FIPS203 and of
+/// ML-KEM-encapDecap-FIPS203). Each value of a file must be the value of the library.
+void runAcvpMlkem(const std::string& directory)
+{
+    using namespace crypto;
+    for (const char* file : {"acvp_mlkem_keygen.json", "acvp_mlkem_encapdecap.json"}) {
+        std::ifstream in(directory + "/" + file, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Json root;
+        std::string error;
+        if (!in || !Json::parse(text, root, error)) {
+            std::fprintf(stderr, "%s: cannot read (%s)\n", file, error.c_str());
+            ++failures;
+            continue;
+        }
+        int count = 0;
+        const int before = failures;
+        for (const Json& group : root.find("testGroups")->asArray()) {
+            if (group.find("parameterSet")->asString() != "ML-KEM-768")
+                continue;
+            const Json* function = group.find("function");
+            const std::string kind = function ? function->asString() : "keyGen";
+            for (const Json& test : group.find("tests")->asArray()) {
+                Bytes publicKey(kMlkem768PublicBytes), secretKey(kMlkem768SecretBytes), cipher(kMlkem768CipherBytes);
+                Bytes shared(kMlkemSharedBytes);
+                bool good = false;
+                if (kind == "keyGen") {
+                    Bytes seed = field(test, "d");
+                    const Bytes z = field(test, "z");
+                    seed.insert(seed.end(), z.begin(), z.end());
+                    good = mlkem768KeyFromSeed(publicKey.data(), secretKey.data(), seed.data()) &&
+                           publicKey == field(test, "ek") && secretKey == field(test, "dk");
+                } else if (kind == "encapsulation") {
+                    good = mlkem768EncapsulateWith(cipher.data(), shared.data(), field(test, "ek").data(), field(test, "m").data()) &&
+                           cipher == field(test, "c") && shared == field(test, "k");
+                } else if (kind == "decapsulation") {
+                    // Also for a modified ciphertext: the file has the secret of the implicit rejection.
+                    good = mlkem768Decapsulate(shared.data(), field(test, "dk").data(), field(test, "c").data()) &&
+                           shared == field(test, "k");
+                } else if (kind == "encapsulationKeyCheck") {
+                    const Bytes key = field(test, "ek");
+                    const Bytes message(kMlkemMessageBytes, 1);
+                    const bool passed = key.size() == kMlkem768PublicBytes &&
+                                        mlkem768EncapsulateWith(cipher.data(), shared.data(), key.data(), message.data());
+                    good = passed == test.find("testPassed")->asBool();
+                } else if (kind == "decapsulationKeyCheck") {
+                    const Bytes key = field(test, "dk");
+                    const bool passed = key.size() == kMlkem768SecretBytes &&
+                                        mlkem768Decapsulate(shared.data(), key.data(), cipher.data());
+                    good = passed == test.find("testPassed")->asBool();
+                } else {
+                    continue;
+                }
+                ++count;
+                if (!good) {
+                    std::fprintf(stderr, "%s: tcId %lld (%s) failed\n", file, test.find("tcId")->asInt(), kind.c_str());
+                    ++failures;
+                }
+            }
+        }
+        std::printf("[crypt_wycheproof] %s %s: %d vectors\n", failures == before ? "ok  " : "FAIL", file, count);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 2) {
@@ -194,6 +315,29 @@ int main(int argc, char** argv)
                crypto::p256Verify(publicKey.data(), message.data(), message.size(), signature.data(), 32,
                                   signature.data() + 32, 32);
     });
+    using Verify = bool (*)(const std::uint8_t*, const void*, std::size_t, const std::uint8_t*, std::size_t, const std::uint8_t*,
+                            std::size_t) noexcept;
+    struct Curve
+    {
+        const char* name;
+        std::size_t bytes;
+        Verify verify;
+    };
+    for (const Curve& curve : {Curve{"secp384r1_sha384", 48, crypto::p384Verify}, Curve{"secp521r1_sha512", 66, crypto::p521Verify}}) {
+        runFile(directory, ("ecdsa_" + std::string(curve.name) + "_test.json").c_str(), [curve](const Json& group, const Json& test, bool&) {
+            const Bytes publicKey = field(*group.find("publicKey"), "uncompressed"), message = field(test, "msg");
+            Bytes r, s;
+            return publicKey.size() == 2 * curve.bytes + 1 && readDerSignature(field(test, "sig"), r, s) &&
+                   curve.verify(publicKey.data(), message.data(), message.size(), r.data(), r.size(), s.data(), s.size());
+        });
+        runFile(directory, ("ecdsa_" + std::string(curve.name) + "_p1363_test.json").c_str(), [curve](const Json& group, const Json& test, bool&) {
+            const Bytes publicKey = field(*group.find("publicKey"), "uncompressed"), message = field(test, "msg");
+            const Bytes signature = field(test, "sig");
+            return publicKey.size() == 2 * curve.bytes + 1 && signature.size() == 2 * curve.bytes &&
+                   curve.verify(publicKey.data(), message.data(), message.size(), signature.data(), curve.bytes,
+                                signature.data() + curve.bytes, curve.bytes);
+        });
+    }
     for (const char* bits : {"2048", "3072", "4096", "8192"}) {
         runRsa(directory, ("rsa_signature_" + std::string(bits) + "_sha256_test.json").c_str(), crypto::RsaDigest::Sha256);
         runRsa(directory, ("rsa_signature_" + std::string(bits) + "_sha512_test.json").c_str(), crypto::RsaDigest::Sha512);
@@ -216,6 +360,9 @@ int main(int argc, char** argv)
         wrong = out != message || sealed != cipher || Bytes(sealedTag, sealedTag + 16) != tag;
         return true;
     });
+
+    runMlkem(directory);
+    runAcvpMlkem(directory);
 
     runHmac<hash::Sha1>(directory, "hmac_sha1_test.json");
     runHmac<hash::Sha256>(directory, "hmac_sha256_test.json");

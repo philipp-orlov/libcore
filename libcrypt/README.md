@@ -18,7 +18,8 @@ side-channel defects.
 | `crypt/aes.hpp` | AES-128 and AES-256 in CTR and GCM, with processor instructions only. `aesAvailable()` tells if the processor has them. | FIPS 197, SP 800-38A, SP 800-38D |
 | `crypt/bignum.hpp` | `BigModulus`: arithmetic modulo an odd number of up to 8192 bits, for public values only | — |
 | `crypt/rsa.hpp` | RSASSA-PKCS1-v1_5 verification, SHA-256 and SHA-512, 2048 to 8192 bits | RFC 8017 |
-| `crypt/p256.hpp` | ECDSA P-256 verification with SHA-256 | FIPS 186-5 |
+| `crypt/p256.hpp`, `crypt/p384.hpp`, `crypt/p521.hpp` | ECDSA verification: P-256 with SHA-256, P-384 with SHA-384, P-521 with SHA-512 | FIPS 186-5 |
+| `crypt/mlkem.hpp` | ML-KEM-768: key generation, encapsulation, decapsulation | FIPS 203 |
 
 `bcryptPbkdf`, the key derivation of the OpenSSH key files, is in libpass (`pass/pass.hpp`).
 
@@ -27,8 +28,8 @@ the cache.
 
 ## Rules
 
-1. Use no secret value in a branch, in an array index or in a division. `bignum`, `rsa` and `p256` are the
-   exception: they see only public keys and signatures, and their time depends on these values. Do not give them a
+1. Use no secret value in a branch, in an array index or in a division. `bignum`, `rsa`, `p256`, `p384` and `p521`
+   are the exception: they see only public keys and signatures, and their time depends on these values. Do not give them a
    secret.
 2. Make each mask that comes from a secret with `maskFromBit` (`src/crypt_internal.hpp`). It has the value barrier.
 3. Allocate no memory.
@@ -39,9 +40,9 @@ the cache.
 
 | Test | How to run it |
 |---|---|
-| RFC vectors | `ctest -R crypt_` |
-| Wycheproof vectors | `libcrypt/tools/fetch_wycheproof.sh <dir>`, then configure with `-DCRYPT_WYCHEPROOF_DIR=<dir>`; the test is `crypt_wycheproof` |
-| Constant time (the ctgrind method) | Install Valgrind (Linux). CMake then adds the test `crypt_consttime` |
+| RFC and FIPS vectors | `ctest -R crypt_` |
+| Wycheproof vectors, and the ML-KEM vectors of the NIST ACVP server | `libcrypt/tools/fetch_wycheproof.sh <dir>`, then configure with `-DCRYPT_WYCHEPROOF_DIR=<dir>`; the test is `crypt_wycheproof` |
+| Constant time (the ctgrind method) | Install Valgrind (Linux). CMake then adds the test `crypt_consttime`. `tests/consttime.supp` has one suppression: the public matrix seed of ML-KEM. |
 | Timing (the dudect method) | `libcrypt/crypt_timing [measurements]`. A \|t\| above 10 is a leak |
 | Differential fuzzer against OpenSSL | Configure with `-DCMAKE_CXX_COMPILER=clang++ -DCRYPT_BUILD_FUZZ=ON`, then `libcrypt/fuzz_crypt_diff -max_total_time=3600` |
 | Sanitizers | `-DCORE_SANITIZE=address,undefined` or `-DCORE_SANITIZE=thread` |
@@ -60,3 +61,5 @@ the cache.
 The assembly of `x25519`, `geScalarMul`, `geEncode` and `scReduce` was read for Apple clang (arm64, x86-64) and
 GCC 13 (arm64). Each conditional branch there is a loop counter or the stack check. The assembly of clang-cl was not
 read.
+
+The assembly of `mlkem` was not read. Its constant-time test passes with GCC 13 and clang 18 on Linux arm64.

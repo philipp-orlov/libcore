@@ -1,0 +1,13 @@
+# Suppressions for crypt_test_consttime (valgrind --suppressions).
+# ML-KEM: the seed of the matrix (rho) is a part of the public key, but key generation makes it from the secret seed.
+# Memcheck cannot know that it is public. The rejection sampling of the matrix has branches on it.
+{
+   mlkem_matrix_seed_branch
+   Memcheck:Cond
+   fun:*sampleMatrix*
+}
+{
+   mlkem_matrix_seed_index
+   Memcheck:Value8
+   fun:*sampleMatrix*
+}

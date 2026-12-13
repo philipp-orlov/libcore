@@ -1,5 +1,5 @@
-add_library(core_crypt STATIC src/aes.cpp src/bignum.cpp src/chacha.cpp src/ecdsa.cpp src/ed25519.cpp src/p256.cpp src/random.cpp
-                              src/rsa.cpp src/x25519.cpp)
+add_library(core_crypt STATIC src/aes.cpp src/bignum.cpp src/chacha.cpp src/ecdsa.cpp src/ed25519.cpp src/mlkem.cpp src/p256.cpp
+                              src/p384.cpp src/p521.cpp src/random.cpp src/rsa.cpp src/x25519.cpp)
 add_library(core::crypt ALIAS core_crypt)
 target_include_directories(core_crypt PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(core_crypt PUBLIC cxx_std_17)
@@ -22,7 +22,7 @@ if(CRYPT_BUILD_FUZZ)
 endif()
 
 if(CORE_BUILD_TESTS)
-    foreach(name aes bignum chacha ed25519 hmac p256 random rsa x25519)
+    foreach(name aes bignum chacha ed25519 hmac mlkem p256 p384 p521 random rsa x25519)
         add_executable(crypt_test_${name} tests/test_${name}.cpp)
         target_link_libraries(crypt_test_${name} PRIVATE core::crypt)
         target_include_directories(crypt_test_${name} PRIVATE ${CMAKE_SOURCE_DIR}/libbase/tests)
@@ -44,7 +44,8 @@ if(CORE_BUILD_TESTS)
         target_include_directories(crypt_test_consttime PRIVATE ${CMAKE_SOURCE_DIR}/libbase/tests ${CRYPT_VALGRIND_INCLUDE})
         core_target_defaults(crypt_test_consttime)
         add_test(NAME crypt_consttime
-                 COMMAND ${CRYPT_VALGRIND} --quiet --error-exitcode=1 $<TARGET_FILE:crypt_test_consttime>)
+                 COMMAND ${CRYPT_VALGRIND} --quiet --error-exitcode=1
+                         --suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/consttime.supp $<TARGET_FILE:crypt_test_consttime>)
     endif()
 
     # The timing test (the dudect method). It is not a ctest test: its result depends on what else the computer does.
