@@ -169,4 +169,30 @@ TEST(sshForm)
     CHECK(back == plain);
 }
 
+// A call with much data makes some blocks at one time. The result must be the same as with one block at one time,
+// also when the low word of the counter goes to 0.
+TEST(chachaManyBlocks)
+{
+    const Bytes key = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    const Bytes nonce = unhex("0001020304050607");
+    Bytes plain(3000);
+    for (std::size_t i = 0; i < plain.size(); ++i)
+        plain[i] = std::uint8_t(i * 7 + i / 256);
+    for (const std::uint64_t counter : {std::uint64_t(0), std::uint64_t(0xfffffff9), std::uint64_t(0xfffffffe), std::uint64_t(0x1ffffffff)}) {
+        Bytes slow(plain.size());
+        crypto::ChaCha20 one = crypto::ChaCha20::withNonce8(key.data(), nonce.data(), counter);
+        for (std::size_t at = 0; at < plain.size(); at += 64)
+            one.crypt(slow.data() + at, plain.data() + at, std::min<std::size_t>(64, plain.size() - at));
+        for (const std::size_t first : {std::size_t(0), std::size_t(1), std::size_t(64), std::size_t(100)}) {
+            for (const std::size_t size : {std::size_t(511), std::size_t(512), std::size_t(513), std::size_t(1024), std::size_t(2999), std::size_t(3000)}) {
+                Bytes fast(size);
+                crypto::ChaCha20 many = crypto::ChaCha20::withNonce8(key.data(), nonce.data(), counter);
+                many.crypt(fast.data(), plain.data(), first);
+                many.crypt(fast.data() + first, plain.data() + first, size - first);
+                CHECK(fast == Bytes(slow.begin(), slow.begin() + std::ptrdiff_t(size)));
+            }
+        }
+    }
+}
+
 int main() { return tst::runAll("crypt_chacha"); }

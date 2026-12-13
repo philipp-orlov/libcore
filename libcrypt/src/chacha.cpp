@@ -48,6 +48,73 @@ void chachaBlock(u8* out, const u32* state) noexcept
     secureClear(x, sizeof x);
 }
 
+#if defined(__GNUC__)
+#define CRYPT_CHACHA_WIDE 1
+
+/// One word of the state for 4 blocks. GCC and Clang make vector instructions of the operations on this type.
+typedef u32 Lanes __attribute__((vector_size(16)));
+/// chachaXorWide makes kSets times 4 blocks at one time. 2 sets are the fastest on arm64 and x86-64.
+constexpr int kSets = 2;
+constexpr std::size_t kWideBytes = 64 * 4 * kSets;
+
+#define CRYPT_CHACHA_STEP(a, b, c, bits)                                     \
+    for (int set = 0; set < kSets; ++set) {                             \
+        x[set][a] += x[set][b];                                              \
+        x[set][c] ^= x[set][a];                                              \
+        x[set][c] = (x[set][c] << bits) | (x[set][c] >> (32 - bits));        \
+    }
+#define CRYPT_CHACHA_QUARTER(a, b, c, d) \
+    CRYPT_CHACHA_STEP(a, b, d, 16)       \
+    CRYPT_CHACHA_STEP(c, d, b, 12)       \
+    CRYPT_CHACHA_STEP(a, b, d, 8)        \
+    CRYPT_CHACHA_STEP(c, d, b, 7)
+
+/// out = in XOR the key stream of `groups` times kWideBytes, from the counter of `state`. It moves the counter.
+void chachaXorWide(u8* out, const u8* in, std::size_t groups, u32* state) noexcept
+{
+    Lanes x[kSets][16], start[kSets][16];
+    for (; groups; --groups) {
+        for (int set = 0; set < kSets; ++set) {
+            for (int i = 0; i < 16; ++i)
+                start[set][i] = Lanes{state[i], state[i], state[i], state[i]};
+            // The counter is a number of 64 bits in the words 12 and 13. It is not secret.
+            for (int lane = 0; lane < 4; ++lane) {
+                const u32 low = state[12] + u32(lane);
+                start[set][12][lane] = low;
+                start[set][13][lane] = state[13] + (low < state[12]);
+            }
+            state[13] += state[12] + 4 < state[12];
+            state[12] += 4;
+        }
+        std::memcpy(x, start, sizeof x);
+        for (int round = 0; round < 10; ++round) {
+            CRYPT_CHACHA_QUARTER(0, 4, 8, 12)
+            CRYPT_CHACHA_QUARTER(1, 5, 9, 13)
+            CRYPT_CHACHA_QUARTER(2, 6, 10, 14)
+            CRYPT_CHACHA_QUARTER(3, 7, 11, 15)
+            CRYPT_CHACHA_QUARTER(0, 5, 10, 15)
+            CRYPT_CHACHA_QUARTER(1, 6, 11, 12)
+            CRYPT_CHACHA_QUARTER(2, 7, 8, 13)
+            CRYPT_CHACHA_QUARTER(3, 4, 9, 14)
+        }
+        for (int set = 0; set < kSets; ++set) {
+            for (int i = 0; i < 16; ++i) {
+                const Lanes word = x[set][i] + start[set][i];
+                for (int lane = 0; lane < 4; ++lane)
+                    storeLe32(out + 64 * lane + 4 * i, loadLe32(in + 64 * lane + 4 * i) ^ word[lane]);
+            }
+            in += 256;
+            out += 256;
+        }
+    }
+    secureClear(x, sizeof x);
+    secureClear(start, sizeof start);
+}
+
+#undef CRYPT_CHACHA_QUARTER
+#undef CRYPT_CHACHA_STEP
+#endif
+
 void setKey(u32* state, const u8* key) noexcept
 {
     state[0] = 0x61707865u;  // "expand 32-byte k"
@@ -94,6 +161,16 @@ ChaCha20::~ChaCha20()
 void ChaCha20::crypt(std::uint8_t* out, const std::uint8_t* in, std::size_t size) noexcept
 {
     while (size) {
+#ifdef CRYPT_CHACHA_WIDE
+        if (left_ == 0 && size >= kWideBytes) {
+            const std::size_t groups = size / kWideBytes;
+            chachaXorWide(out, in, groups, state_);
+            out += groups * kWideBytes;
+            in += groups * kWideBytes;
+            size -= groups * kWideBytes;
+            continue;
+        }
+#endif
         if (left_ == 0) {
             chachaBlock(block_, state_);
             // The counter of the original form is 64 bits. The RFC form must not reach the carry (see the header).
