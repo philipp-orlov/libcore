@@ -15,10 +15,21 @@ side-channel defects.
 | `crypt/ed25519.hpp` | Ed25519 key from a seed, sign, strict verify | RFC 8032 |
 | `crypt/chacha.hpp` | ChaCha20, Poly1305, the AEAD, `chacha20-poly1305@openssh.com` | RFC 8439, OpenSSH PROTOCOL.chacha20poly1305 |
 | `crypt/hmac.hpp` | HMAC over `hash::Sha1`, `hash::Sha256`, `hash::Sha512` | RFC 2104 |
+| `crypt/aes.hpp` | AES-128 and AES-256 in CTR and GCM, with processor instructions only. `aesAvailable()` tells if the processor has them. | FIPS 197, SP 800-38A, SP 800-38D |
+| `crypt/bignum.hpp` | `BigModulus`: arithmetic modulo an odd number of up to 8192 bits, for public values only | — |
+| `crypt/rsa.hpp` | RSASSA-PKCS1-v1_5 verification, SHA-256 and SHA-512, 2048 to 8192 bits | RFC 8017 |
+| `crypt/p256.hpp` | ECDSA P-256 verification with SHA-256 | FIPS 186-5 |
+
+`bcryptPbkdf`, the key derivation of the OpenSSH key files, is in libpass (`pass/pass.hpp`).
+
+The library has no RSA signing and no ECDSA signing. It has no AES in software: a table AES leaks the key through
+the cache.
 
 ## Rules
 
-1. Use no secret value in a branch, in an array index or in a division.
+1. Use no secret value in a branch, in an array index or in a division. `bignum`, `rsa` and `p256` are the
+   exception: they see only public keys and signatures, and their time depends on these values. Do not give them a
+   secret.
 2. Make each mask that comes from a secret with `maskFromBit` (`src/crypt_internal.hpp`). It has the value barrier.
 3. Allocate no memory.
 4. Clear keys and intermediate state with `secureClear`.
