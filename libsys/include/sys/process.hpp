@@ -56,7 +56,10 @@ public:
 private:
     void closeAll() noexcept;
     long pid_ = -1;
-    int outFd_ = -1, wakeRead_ = -1, wakeWrite_ = -1;
+    int outFd_ = -1;
+#if !defined(_WIN32)
+    int wakeRead_ = -1, wakeWrite_ = -1;  // the pipe of interrupt()
+#endif
     bool groupLeader_ = false;
     int exitCode_ = -1;
     std::atomic<bool> interrupted_{false};

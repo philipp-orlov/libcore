@@ -68,8 +68,6 @@ constexpr ULONG kCompletionBatch = 64;
 // How long a listener that could not start an accept (no socket to be had,
 // say) waits before it tries again.
 constexpr std::chrono::milliseconds kAcceptRetryDelay{100};
-constexpr ULONG_PTR kIoKey =
-    1;  // per-handler completion key; handler ptr carried via OVERLAPPED subtype instead
 // The key of the handles callers tie to the port themselves (IoLoop::associate): the OVERLAPPED is a Completion.
 constexpr ULONG_PTR kCompletionKey = 2;
 
@@ -884,7 +882,10 @@ struct FdWatcher::Impl
 };
 
 FdWatcher::FdWatcher(IoLoop& loop, int fd) : loop_(loop), fd_(fd), impl_(std::make_shared<Impl>()) {}
-FdWatcher::~FdWatcher() = default;
+FdWatcher::~FdWatcher()
+{
+    (void)loop_;  // only the epoll and kqueue backends watch on it
+}
 
 void FdWatcher::start(uint32_t, std::function<void(uint32_t)>)
 {

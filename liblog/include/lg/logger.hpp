@@ -103,11 +103,16 @@ private:
     std::mutex shutdownMu_;
 };
 
+namespace detail {
+// A function, so that GCC does not warn that the comparison with LG_MIN_LEVEL 0 is always true (-Wtype-limits).
+constexpr bool atLeast(int level, int minimum) noexcept { return level >= minimum; }
+}  // namespace detail
+
 }  // namespace lg
 
 #define LG_LOG_(logger, lvl, ...)                                                       \
     do {                                                                                \
-        if (static_cast<int>(lvl) >= LG_MIN_LEVEL && (logger).enabled(lvl))             \
+        if (::lg::detail::atLeast(static_cast<int>(lvl), LG_MIN_LEVEL) && (logger).enabled(lvl)) \
             (logger).write(lvl, __VA_ARGS__);                                           \
     } while (0)
 #define LG_TRACE(...) LG_LOG_(::lg::Logger::instance(), ::lg::Level::Trace, __VA_ARGS__)

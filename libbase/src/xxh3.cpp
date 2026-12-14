@@ -412,7 +412,7 @@ struct Kernel
     const char* name;
 };
 
-constexpr Kernel kScalarKernel{accumulateScalar, scrambleScalar, "XXH3-64/in-tree-C++17/scalar"};
+[[maybe_unused]] constexpr Kernel kScalarKernel{accumulateScalar, scrambleScalar, "XXH3-64/in-tree-C++17/scalar"};
 #if BASE_XXH3_NEON
 constexpr Kernel kNeonKernel{accumulateNeon, scrambleNeon, "XXH3-64/in-tree-C++17/neon"};
 #endif

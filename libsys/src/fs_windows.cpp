@@ -49,11 +49,7 @@ std::string utf8(const wchar_t* text, std::size_t length)
 
 HANDLE handleOf(int fd) noexcept { return HANDLE(::_get_osfhandle(fd)); }
 
-std::int64_t nanos(const FILETIME& t) noexcept
-{
-    const std::int64_t ticks = std::int64_t((std::uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime);
-    return (ticks - 116444736000000000LL) * 100;  // 100 ns ticks since 1601
-}
+// From 100 ns ticks since 1601.
 std::int64_t nanos(const LARGE_INTEGER& t) noexcept { return (t.QuadPart - 116444736000000000LL) * 100; }
 
 FILETIME fileTime(std::int64_t ns) noexcept
