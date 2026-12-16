@@ -41,45 +41,61 @@ ThreadPool::ThreadPool(ThreadPoolOptions options) : options_(std::move(options))
     unsigned n = options_.threads ? options_.threads : sys::cpuTopology().performance;
     n = std::max(1u, n);
     workers_.reserve(n);
-    for (unsigned i = 0; i < n; ++i)
-        workers_.emplace_back([this, i] { workerLoop(i); });
+    try {
+        for (unsigned i = 0; i < n; ++i)
+            workers_.emplace_back([this, i] { workerLoop(i); });
+    } catch (...) {
+        // The destructor does not run for a constructor that throws, and a joinable std::thread that is destroyed
+        // ends the process: stop and join the workers already started, then let the caller see the error.
+        stopAndJoin();
+        throw;
+    }
 }
 
 ThreadPool::~ThreadPool() { shutdown(); }
 
-bool ThreadPool::push(Task& task) noexcept {
-    if (stopping_.load(std::memory_order_acquire)) {
-        rejected_.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    std::size_t pos = enqueuePos_.load(std::memory_order_relaxed);
+ThreadPool::Slot ThreadPool::reserve() noexcept {
+    std::uint64_t pos = enqueuePos_.load(std::memory_order_relaxed);
     for (;;) {
+        if (pos & kClosed) {
+            rejected_.fetch_add(1, std::memory_order_relaxed);
+            return {nullptr, 0};
+        }
         Cell& cell = cells_[pos & mask_];
-        const std::size_t seq = cell.seq.load(std::memory_order_acquire);
-        const std::intptr_t diff = static_cast<std::intptr_t>(seq) - static_cast<std::intptr_t>(pos);
+        const std::uint64_t seq = cell.seq.load(std::memory_order_acquire);
+        const std::int64_t diff = static_cast<std::int64_t>(seq - pos);
         if (diff == 0) {
-            if (enqueuePos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-                cell.task = std::move(task);
-                cell.seq.store(pos + 1, std::memory_order_release);
-                break;
-            }
+            // Fails (and reloads) if shutdown() set kClosed since the load: the close and the reservation are
+            // ordered on this one atomic.
+            if (enqueuePos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
+                return {&cell, pos};
         } else if (diff < 0) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
-            return false;   // full
+            return {nullptr, 0};   // full
         } else {
             pos = enqueuePos_.load(std::memory_order_relaxed);
         }
     }
+}
+
+void ThreadPool::publish(Slot slot) noexcept {
+    slot.cell->seq.store(slot.pos + 1, std::memory_order_release);
     notifyOne();
-    return true;
+}
+
+void ThreadPool::abandon(Slot slot) noexcept {
+    rejected_.fetch_add(1, std::memory_order_relaxed);
+    slot.cell->task.reset();
+    slot.cell->seq.store(slot.pos + 1, std::memory_order_release);
+    notifyOne();
 }
 
 bool ThreadPool::pop(Task& out) noexcept {
-    std::size_t pos = dequeuePos_.load(std::memory_order_relaxed);
+    std::uint64_t pos = dequeuePos_.load(std::memory_order_relaxed);
     for (;;) {
         Cell& cell = cells_[pos & mask_];
-        const std::size_t seq = cell.seq.load(std::memory_order_acquire);
-        const std::intptr_t diff = static_cast<std::intptr_t>(seq) - static_cast<std::intptr_t>(pos + 1);
+        const std::uint64_t seq = cell.seq.load(std::memory_order_acquire);
+        const std::int64_t diff = static_cast<std::int64_t>(seq - (pos + 1));
         if (diff == 0) {
             if (dequeuePos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                 out = std::move(cell.task);
@@ -105,24 +121,44 @@ void ThreadPool::notifyOne() noexcept {
 }
 
 std::size_t ThreadPool::pendingTasks() const noexcept {
-    const std::size_t e = enqueuePos_.load(std::memory_order_relaxed), d = dequeuePos_.load(std::memory_order_relaxed);
-    return e >= d ? e - d : 0;
+    const std::uint64_t e = enqueuePos_.load(std::memory_order_relaxed) & ~kClosed;
+    const std::uint64_t d = dequeuePos_.load(std::memory_order_relaxed);
+    return e >= d ? static_cast<std::size_t>(e - d) : 0;
 }
 
 bool ThreadPool::tryEnqueueBoxed(std::function<void()> f) {
     struct Boxed {
         std::function<void()> fn;
     };
-    auto* box = new Boxed{std::move(f)};
+    const Slot slot = reserve();   // first, so that a rejected task costs no allocation
+    if (!slot.cell)
+        return false;
+    Boxed* box;
+    try {
+        box = new Boxed{std::move(f)};
+    } catch (...) {
+        abandon(slot);
+        throw;
+    }
     boxed_.fetch_add(1, std::memory_order_relaxed);
-    Task t([box] {
+    slot.cell->task = Task([box] {
         std::unique_ptr<Boxed> owner(box);
         owner->fn();
     });
-    if (push(t))
-        return true;
-    delete box;   // the task object was not consumed; its capture is just a pointer
-    return false;
+    publish(slot);
+    return true;
+}
+
+void ThreadPool::run(Task& task) noexcept {
+    if (!task)
+        return;   // a slot whose task could not be constructed
+    try {
+        task();
+    } catch (...) {
+        failed_.fetch_add(1, std::memory_order_relaxed);
+    }
+    task = Task();   // release captures now
+    executed_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void ThreadPool::workerLoop(unsigned index) {
@@ -149,13 +185,7 @@ void ThreadPool::workerLoop(unsigned index) {
     Task task;
     for (;;) {
         if (pop(task)) {
-            try {
-                task();
-            } catch (...) {
-                failed_.fetch_add(1, std::memory_order_relaxed);
-            }
-            task = Task();   // release captures now
-            executed_.fetch_add(1, std::memory_order_relaxed);
+            run(task);
             continue;
         }
         // Spin, then park.
@@ -173,19 +203,17 @@ void ThreadPool::workerLoop(unsigned index) {
         sleepers_.fetch_add(1, std::memory_order_seq_cst);
         if (pop(task)) {
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            try {
-                task();
-            } catch (...) {
-                failed_.fetch_add(1, std::memory_order_relaxed);
-            }
-            task = Task();
-            executed_.fetch_add(1, std::memory_order_relaxed);
+            run(task);
             continue;
         }
-        if (stopping_.load(std::memory_order_acquire)) {
+        const std::uint64_t enq = enqueuePos_.load(std::memory_order_acquire);
+        if (enq & kClosed) {
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            if (pendingTasks() == 0)
+            // Closed: no position past enq can be reserved any more. Leave once every reserved position has been
+            // taken; a producer may still be filling one it reserved before the close, so wait for it.
+            if (dequeuePos_.load(std::memory_order_acquire) == (enq & ~kClosed))
                 return;
+            std::this_thread::yield();
             continue;
         }
         sys::waitOnAddress(wakeWord_, ticket);
@@ -193,16 +221,20 @@ void ThreadPool::workerLoop(unsigned index) {
     }
 }
 
-void ThreadPool::shutdown() {
-    if (workers_.empty())
-        return;
-    stopping_.store(true, std::memory_order_release);
+void ThreadPool::stopAndJoin() noexcept {
+    enqueuePos_.fetch_or(kClosed, std::memory_order_acq_rel);
     wakeWord_.fetch_add(1, std::memory_order_release);
     sys::wakeAll(wakeWord_);
     for (std::thread& t : workers_)
         if (t.joinable())
             t.join();
     workers_.clear();
+}
+
+void ThreadPool::shutdown() {
+    if (workers_.empty())
+        return;
+    stopAndJoin();
 }
 
 }  // namespace sched

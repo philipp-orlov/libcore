@@ -10,7 +10,7 @@ target_link_libraries(core_sched PUBLIC core::sys core::base)
 core_target_defaults(core_sched)
 
 if(CORE_BUILD_TESTS)
-    foreach(t thread_pool parallel_for timer_heap timer_wheel task_queue)
+    foreach(t thread_pool thread_pool_start parallel_for timer_heap timer_wheel task_queue)
         add_executable(sched_test_${t} tests/test_${t}.cpp)
         target_link_libraries(sched_test_${t} PRIVATE core::sched)
         target_include_directories(sched_test_${t} PRIVATE ${CMAKE_SOURCE_DIR}/libbase/tests ${CMAKE_SOURCE_DIR}/libbench/include)

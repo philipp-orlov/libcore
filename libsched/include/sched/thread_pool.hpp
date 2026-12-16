@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "base/inline_function.hpp"
@@ -41,13 +42,28 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     // False when the queue is full or the pool is stopping; the task is neither run nor consumed in that case
-    // (the argument is moved only on success).
+    // (the argument is moved only once a slot is reserved for it). May race with shutdown(): a task for which this
+    // returns true runs before shutdown() returns. Destroying the pool while a call is in flight is not allowed.
     template <class F>
     bool tryEnqueue(F&& f) {
-        static_assert(sizeof(std::decay_t<F>) <= 48,
+        using D = std::decay_t<F>;
+        static_assert(sizeof(D) <= 48,
                       "task capture too large for the inline task slot: capture a pointer to a pooled context instead");
-        Task t(static_cast<F&&>(f));
-        return push(t);
+        const Slot slot = reserve();
+        if (!slot.cell)
+            return false;
+        if constexpr (std::is_nothrow_constructible_v<D, F&&>) {
+            slot.cell->task = Task(static_cast<F&&>(f));
+        } else {
+            try {
+                slot.cell->task = Task(static_cast<F&&>(f));
+            } catch (...) {
+                abandon(slot);   // the reserved slot is published empty; workers skip it
+                throw;
+            }
+        }
+        publish(slot);
+        return true;
     }
     // For callers that hold an arbitrarily large callable: boxes it on the heap (one allocation) and counts it.
     bool tryEnqueueBoxed(std::function<void()> f);
@@ -68,22 +84,33 @@ public:
 
 private:
     struct Cell {
-        std::atomic<std::size_t> seq;
+        std::atomic<std::uint64_t> seq;
         Task task;
     };
-    bool push(Task& task) noexcept;
+    struct Slot {
+        Cell* cell;
+        std::uint64_t pos;
+    };
+    // Admission and the ring position are one atomic: shutdown() sets kClosed in enqueuePos_, so a reservation either
+    // happened before the close (and the workers wait for it to be published) or fails. A producer that read "open"
+    // and was then preempted cannot publish into a pool whose workers have left.
+    static constexpr std::uint64_t kClosed = std::uint64_t{1} << 63;
+    Slot reserve() noexcept;               // {nullptr, 0} when full or closed (counted as rejected)
+    void publish(Slot slot) noexcept;      // makes the task visible and wakes a worker
+    void abandon(Slot slot) noexcept;      // publishes the slot empty (construction of the task threw)
     bool pop(Task& out) noexcept;
+    void stopAndJoin() noexcept;
     void workerLoop(unsigned index);
+    void run(Task& task) noexcept;
     void notifyOne() noexcept;
 
     ThreadPoolOptions options_;
     std::size_t mask_ = 0;
     std::unique_ptr<Cell[]> cells_;
-    alignas(base::kCacheLine) std::atomic<std::size_t> enqueuePos_{0};
-    alignas(base::kCacheLine) std::atomic<std::size_t> dequeuePos_{0};
+    alignas(base::kCacheLine) std::atomic<std::uint64_t> enqueuePos_{0};   // | kClosed once shutdown() began
+    alignas(base::kCacheLine) std::atomic<std::uint64_t> dequeuePos_{0};
     alignas(base::kCacheLine) std::atomic<std::uint32_t> wakeWord_{0};
     std::atomic<std::uint32_t> sleepers_{0};
-    std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> executed_{0}, failed_{0}, rejected_{0}, boxed_{0};
     std::vector<std::thread> workers_;
 };

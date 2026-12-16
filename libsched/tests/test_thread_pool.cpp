@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -132,6 +133,94 @@ TEST(steadyStateRunsWithoutHeapAllocations) {
         for (int i = 0; i < 200000; ++i) { while (!pool.tryEnqueue([&] { ++n; })) std::this_thread::yield(); }
         while (n.load() < 201000) std::this_thread::yield();
         CHECK_EQ(scope.calls(), 0ull);
+    }
+}
+
+TEST(rejectedTaskIsNotConsumed) {
+    // Full queue: the one worker is busy and the single slot is taken.
+    auto owner = std::make_shared<int>(7);
+    {
+        sched::ThreadPool pool({1, 2});
+        std::atomic<bool> release{false}, started{false};
+        CHECK(pool.tryEnqueue([&] { started = true; while (!release) std::this_thread::yield(); }));
+        while (!started) std::this_thread::yield();
+        CHECK(pool.tryEnqueue([] {}));
+        CHECK(pool.tryEnqueue([] {}));
+        auto task = [p = owner] { (void)p; };
+        CHECK(!pool.tryEnqueue(std::move(task)));
+        CHECK_EQ(owner.use_count(), 2L);   // the capture is still in `task`
+        release = true;
+        pool.shutdown();
+    }
+    // Stopped pool.
+    sched::ThreadPool pool({1, 4});
+    pool.shutdown();
+    auto task = [p = owner] { (void)p; };
+    CHECK_EQ(owner.use_count(), 2L);
+    CHECK(!pool.tryEnqueue(std::move(task)));
+    CHECK_EQ(owner.use_count(), 2L);
+    CHECK(!pool.tryEnqueueBoxed([p = owner] { (void)p; }));
+    CHECK_EQ(pool.boxedTasks(), 0u);   // rejected before anything was boxed
+}
+
+TEST(throwingCopyOfATaskLeavesThePoolUsable) {
+    struct Throws {
+        Throws() = default;
+        Throws(const Throws&) { throw std::runtime_error("copy"); }
+        Throws(Throws&&) noexcept = default;
+        void operator()() const {}
+    };
+    sched::ThreadPool pool({1, 2});
+    Throws t;
+    bool threw = false;
+    try {
+        pool.tryEnqueue(t);   // copies into the slot: throws after the slot is reserved
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK_EQ(pool.rejectedTasks(), 1u);
+    std::atomic<int> n{0};
+    for (int i = 0; i < 10; ++i)
+        while (!pool.tryEnqueue([&] { ++n; })) std::this_thread::yield();
+    pool.shutdown();
+    CHECK_EQ(n.load(), 10);
+    CHECK_EQ(pool.executedTasks(), 10u);   // the empty slot is skipped, not run
+    CHECK_EQ(pool.pendingTasks(), 0u);
+}
+
+TEST(shutdownRacingProducersLosesNoAcceptedTask) {
+    // Producers enqueue while shutdown() runs: each task for which tryEnqueue returned true runs exactly once, every
+    // other call returned false, and nothing is left in the queue.
+    for (int round = 0; round < 200; ++round) {
+        sched::ThreadPool pool({2, 64});
+        constexpr int kProducers = 4;
+        std::atomic<std::uint64_t> ran{0};
+        std::atomic<std::uint64_t> accepted{0}, refused{0};
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> producers;
+        for (int p = 0; p < kProducers; ++p)
+            producers.emplace_back([&] {
+                ++ready;
+                while (!go) std::this_thread::yield();
+                for (int i = 0; i < 2000; ++i) {
+                    if (pool.tryEnqueue([&] { ++ran; }))
+                        ++accepted;
+                    else
+                        ++refused;
+                }
+            });
+        while (ready != kProducers) std::this_thread::yield();
+        go = true;
+        if (round % 2)
+            std::this_thread::yield();
+        pool.shutdown();
+        for (auto& t : producers) t.join();
+        CHECK_EQ(ran.load(), accepted.load());
+        CHECK_EQ(pool.executedTasks(), accepted.load());
+        CHECK_EQ(accepted.load() + refused.load(), std::uint64_t{kProducers} * 2000);
+        CHECK_EQ(pool.pendingTasks(), 0u);
     }
 }
 
