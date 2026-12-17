@@ -4,7 +4,7 @@
 #include "mem/size_class_pool.hpp"
 
 #include <cstring>
-#if defined(__linux__)
+#if !defined(_WIN32)
 #include <sys/mman.h>
 #endif
 #include <new>
@@ -570,7 +570,7 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
         return {};
     if (from == to)
         return block;
-#if defined(__linux__)
+#if !defined(_WIN32)
     if (from < firstLargeClass_ || to < firstLargeClass_)
         return {};
     const std::size_t k = stripeOf(block.data);
@@ -599,6 +599,7 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
         }
     }
     if (ok && newBytes != oldBytes) {
+#if defined(__linux__)
         void* q = ::mremap(e.ptr, oldBytes, newBytes, 0);   // in place first: no new address to record
         if (q == MAP_FAILED && newBytes > oldBytes) {
             // Elsewhere: a place reserved first, recorded as this stripe's, then the pages moved onto it, so that a
@@ -617,6 +618,15 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
                 }
             }
         }
+#else
+        // No mremap: a shrink gives back the pages past the new end, and the block stays where it is. A growth is not
+        // done here (the caller copies).
+        void* q = MAP_FAILED;
+        if (newBytes < oldBytes) {
+            sys::vmUnmap(static_cast<char*>(e.ptr) + newBytes, oldBytes - newBytes);
+            q = e.ptr;
+        }
+#endif
         if (q == MAP_FAILED) {
             if (newBytes > oldBytes)
                 mapped_.fetch_sub(newBytes - oldBytes, std::memory_order_relaxed);
