@@ -7,6 +7,10 @@
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <new>
 
 #include "base/status.hpp"
@@ -24,6 +28,51 @@ constexpr std::size_t kMaxPending = 64;
 constexpr unsigned kLeafBits = 16;
 constexpr std::size_t kRadixLeaf = std::size_t{1} << kLeafBits;
 constexpr unsigned kAddressBits = 48;
+
+#if !defined(_WIN32)
+// The mapping [p, p + oldBytes) made `newBytes` long where it is: a shrink unmaps the pages past the new end, a growth
+// takes the pages right after it when nothing is mapped there. False when it cannot: nothing changed.
+bool resizeInPlace(void* p, std::size_t oldBytes, std::size_t newBytes) noexcept {
+#if defined(__linux__)
+    return ::mremap(p, oldBytes, newBytes, 0) != MAP_FAILED;
+#else
+    char* const base = static_cast<char*>(p);
+    if (newBytes < oldBytes) {
+        sys::vmUnmap(base + newBytes, oldBytes - newBytes);
+        return true;
+    }
+    // (The address is a hint: the kernel maps elsewhere when the pages there are in use.)
+    void* more = ::mmap(base + oldBytes, newBytes - oldBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (more == MAP_FAILED)
+        return false;
+    if (more == base + oldBytes)
+        return true;
+    ::munmap(more, newBytes - oldBytes);
+    return false;
+#endif
+}
+
+// The pages of the mapping [from, from + oldBytes) moved onto the start of `to`, a mapping of `newBytes`, without a copy
+// of the bytes; the rest of `to` stays as it is, and `from` is unmapped. False when it cannot: nothing changed.
+bool movePages(void* from, std::size_t oldBytes, std::size_t newBytes, void* to) noexcept {
+#if defined(__linux__)
+    return ::mremap(from, oldBytes, newBytes, MREMAP_MAYMOVE | MREMAP_FIXED, to) != MAP_FAILED;
+#elif defined(__APPLE__)
+    (void)newBytes;
+    // The pages are mapped at `to` as well (not copied), then unmapped at `from`.
+    mach_vm_address_t at = reinterpret_cast<mach_vm_address_t>(to);
+    vm_prot_t current = VM_PROT_NONE, most = VM_PROT_NONE;
+    if (::mach_vm_remap(::mach_task_self(), &at, oldBytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, ::mach_task_self(),
+                        reinterpret_cast<mach_vm_address_t>(from), FALSE, &current, &most, VM_INHERIT_DEFAULT) != KERN_SUCCESS)
+        return false;
+    sys::vmUnmap(from, oldBytes);
+    return true;
+#else
+    (void)from, (void)oldBytes, (void)newBytes, (void)to;
+    return false;
+#endif
+}
+#endif
 }  // namespace
 
 SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options)), table_(options_.classes) {
@@ -599,8 +648,7 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
         }
     }
     if (ok && newBytes != oldBytes) {
-#if defined(__linux__)
-        void* q = ::mremap(e.ptr, oldBytes, newBytes, 0);   // in place first: no new address to record
+        void* q = resizeInPlace(e.ptr, oldBytes, newBytes) ? e.ptr : MAP_FAILED;   // in place first: no new address to record
         if (q == MAP_FAILED && newBytes > oldBytes) {
             // Elsewhere: a place reserved first, recorded as this stripe's, then the pages moved onto it, so that a
             // failure at any step leaves the block where it was.
@@ -610,7 +658,7 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
                 if (radixCovers(r.base))
                     setOwner(r.base, k);
                 if (stripeOf(r.base) == k)
-                    q = ::mremap(e.ptr, oldBytes, newBytes, MREMAP_MAYMOVE | MREMAP_FIXED, r.base);
+                    q = movePages(e.ptr, oldBytes, newBytes, r.base) ? r.base : MAP_FAILED;
                 if (q == MAP_FAILED) {
                     if (radixCovers(r.base) && stripeOf(r.base) == k)
                         setOwner(r.base, kNone);
@@ -618,15 +666,6 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
                 }
             }
         }
-#else
-        // No mremap: a shrink gives back the pages past the new end, and the block stays where it is. A growth is not
-        // done here (the caller copies).
-        void* q = MAP_FAILED;
-        if (newBytes < oldBytes) {
-            sys::vmUnmap(static_cast<char*>(e.ptr) + newBytes, oldBytes - newBytes);
-            q = e.ptr;
-        }
-#endif
         if (q == MAP_FAILED) {
             if (newBytes > oldBytes)
                 mapped_.fetch_sub(newBytes - oldBytes, std::memory_order_relaxed);

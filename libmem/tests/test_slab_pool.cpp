@@ -335,10 +335,12 @@ TEST(trimPagesGivesBackPagesOfFreeBlocksAndServesThemAgain) {
         std::memset(p, i & 0xFF, 128);
         blocks.push_back(p);
     }
-    // Every 97th stays in use: the pages that hold one keep their bytes.
+    // One in three pages' worth stays in use (every 97th with 4 KiB pages, every 385th with 16 KiB): the pages that hold
+    // one keep their bytes, and the two between are free.
+    const int every = int(3 * sys::pageSize() / 128 + 1);
     std::vector<std::pair<unsigned char*, int>> kept;
     for (int i = 0; i < 40000; ++i) {
-        if (i % 97 == 0)
+        if (i % every == 0)
             kept.push_back({blocks[i], i & 0xFF});
         else
             CHECK(pool.release(blocks[i]));

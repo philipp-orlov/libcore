@@ -5,11 +5,15 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 #include "bench/alloc_budget.hpp"
 #include "mem/size_class_pool.hpp"
 #include "mini_test.hpp"
 #include "sys/proc.hpp"
+#include "sys/vm.hpp"
 
 using namespace std::chrono_literals;
 using mem::PoolOptions;
@@ -126,6 +130,34 @@ TEST(largeBlocksResizeWithoutACopy) {
     pool.release(c);
     CHECK_EQ(g_misuse.load(), 0);
 }
+
+#if !defined(_WIN32)
+TEST(aLargeBlockMovesWhenThePagesAfterItAreTaken) {
+    g_misuse = 0;
+    SizeClassPool pool(opts());
+    auto a = pool.acquire(600 << 10);
+    auto* p = static_cast<unsigned char*>(a.data);
+    for (std::size_t i = 0; i < a.capacity; ++i)
+        p[i] = static_cast<unsigned char>(i * 13);
+    // A page mapped right after the block (or elsewhere, when something is there already): it cannot grow where it is,
+    // so its pages move.
+    char* const after = static_cast<char*>(a.data) + sys::roundUpToPage(a.capacity);
+    void* page = ::mmap(after, sys::pageSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(page != MAP_FAILED);
+    const SizeClassPool::Block grown = pool.tryResize(a, 2u << 20);
+    CHECK(grown.data != nullptr && grown.data != a.data);
+    CHECK(grown.capacity >= (2u << 20));
+    p = static_cast<unsigned char*>(grown.data);
+    bool kept = true;
+    for (std::size_t i = 0; i < a.capacity; ++i)
+        kept = kept && p[i] == static_cast<unsigned char>(i * 13);
+    CHECK(kept);
+    std::memset(grown.data, 1, grown.capacity);   // every page of it is the caller's
+    pool.release(grown);
+    ::munmap(page, sys::pageSize());
+    CHECK_EQ(g_misuse.load(), 0);
+}
+#endif
 
 TEST(retentionCapUnmapsTheExcess) {
     PoolOptions o = opts();

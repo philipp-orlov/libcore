@@ -61,10 +61,10 @@ public:
     Block tryAcquire(std::size_t minBytes) noexcept;
     void release(Block block) noexcept;
     // The block, grown or shrunk to hold `minBytes`, without a copy: the same block when both sizes are in one class;
-    // a large block given new pages or a shorter mapping (Linux, mremap: the page tables move, not the bytes; the
-    // address may change). Other systems but Windows only shrink a large block: the pages past its new end are unmapped,
-    // and it stays where it is. An empty block when it cannot be done this way; `block` is then untouched and still the
-    // caller's. Contents up to the smaller of the two sizes are kept.
+    // a large block given new pages or a shorter mapping (Linux: mremap; macOS: the pages after it, or mach_vm_remap.
+    // The page tables move, not the bytes; the address may change). Other systems but Windows grow a large block only
+    // where it is. An empty block when it cannot be done this way; `block` is then untouched and still the caller's.
+    // Contents up to the smaller of the two sizes are kept.
     Block tryResize(Block block, std::size_t minBytes) noexcept;
 
     void prewarm(std::size_t cls, std::size_t blocks) noexcept;
