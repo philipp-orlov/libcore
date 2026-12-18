@@ -85,6 +85,20 @@ TEST(managementIsForWindows) {
         refused = error.code() == base::Code::InvalidArgument;
     }
     CHECK(refused);
+#if defined(__APPLE__)
+    // A launch agent runs as the user who installs it.
+    bool rejected = false;
+    try {
+        sys::service::Spec spec;
+        spec.name = "sys-service-test";
+        spec.account = "someone";
+        sys::service::install(spec);
+    } catch (const base::Error& error) {
+        rejected = error.code() == base::Code::InvalidArgument;
+    }
+    CHECK(rejected);
+    CHECK(!sys::service::executablePath().empty());
+#else
     if (!sys::service::isElevated()) {
         bool denied = false;
         try {
@@ -96,6 +110,7 @@ TEST(managementIsForWindows) {
         }
         CHECK(denied);
     }
+#endif
 }
 
 int main() { return tst::runAll("service"); }

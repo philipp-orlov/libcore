@@ -2,6 +2,8 @@ add_library(core_sys STATIC src/errno.cpp src/vm.cpp src/wait.cpp src/proc.cpp s
 if(WIN32)
     target_sources(core_sys PRIVATE src/service_windows.cpp src/fs_windows.cpp src/child_windows.cpp src/process_windows.cpp src/shm_windows.cpp)
     target_link_libraries(core_sys PUBLIC advapi32)
+elseif(APPLE)
+    target_sources(core_sys PRIVATE src/service_launchd.cpp)
 else()
     target_sources(core_sys PRIVATE src/service_posix.cpp)
 endif()

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// Other systems' service managers (systemd, launchd) are configured by files that belong to the program's packaging, not
+// Other systems' service managers (systemd) are configured by files that belong to the program's packaging, not
 // driven from the program: the management calls say so.
 
 #include <unistd.h>
@@ -15,7 +15,7 @@ namespace sys::service {
 
 namespace {
 [[noreturn]] void unsupported() {
-    throw base::Error(base::Code::Unimplemented, "installing services is for the Windows service manager; use systemd or launchd here");
+    throw base::Error(base::Code::Unimplemented, "installing services is for the Windows service manager and launchd; use systemd here");
 }
 }  // namespace
 

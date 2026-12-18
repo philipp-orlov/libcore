@@ -139,6 +139,8 @@ int run(const std::string& name, bool asService, const std::function<int(Control
     if (asService) {
 #if defined(_WIN32)
         return detail::runUnderServiceManager(name, body);
+#elif defined(__APPLE__)
+        return detail::runInForeground(name, body);  // launchd stops a service with SIGTERM
 #else
         throw base::Error(base::Code::Unimplemented, "running as a service is for the Windows service manager");
 #endif

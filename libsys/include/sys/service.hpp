@@ -4,11 +4,13 @@
 // Running a program as a system service, and installing and controlling one.
 //
 // run() is the one call every platform has: it runs the program's body and delivers the request to stop (Ctrl-C and SIGTERM in
-// a console; on Windows, also the service manager's Stop and Shutdown) as a call to the function the body registered, so that a
-// program has one way to end whether a person or the system started it.
+// a console and under launchd; on Windows, also the service manager's Stop and Shutdown) as a call to the function the body
+// registered, so that a program has one way to end whether a person or the system started it.
 //
-// install(), remove(), start(), stop() and state() drive the Windows service control manager. Other systems have their own
-// (systemd units, launchd plists) and are not driven from here: there kSupported is false and these throw Unimplemented.
+// install(), remove(), start(), stop() and state() drive the Windows service control manager, and launchd on macOS. On macOS a
+// service is a launch agent of the user who installs it (~/Library/LaunchAgents/<name>.plist, the domain gui/<uid>): it runs
+// while that user is logged in, and needs no administrator. Other systems (systemd units) are not driven from here: there
+// kSupported is false and these throw Unimplemented.
 //
 //     int main(int argc, char** argv) {
 //         const bool asService = argc > 1 && std::string(argv[1]) == "--service";
@@ -32,7 +34,7 @@
 
 namespace sys::service {
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 inline constexpr bool kSupported = true;
 #else
 inline constexpr bool kSupported = false;
@@ -54,7 +56,7 @@ public:
 
 /// Runs `body` and returns its result, which becomes the exit code. With `asService` the process was started by the Windows
 /// service control manager, to which this connects as service `name` (throws Unavailable when it was not). Otherwise, or on
-/// another system, it runs in the foreground and stops on Ctrl-C and SIGTERM. An exception from `body` is reported (to the
+/// another system, it runs in the foreground and stops on Ctrl-C and SIGTERM (launchd stops a service with SIGTERM). An exception from `body` is reported (to the
 /// event log under a service, to stderr otherwise) and gives exit code 1.
 int run(const std::string& name, bool asService, const std::function<int(Control&)>& body);
 
@@ -70,10 +72,10 @@ struct Spec {
     std::vector<std::string> arguments;
     /// "" is the virtual account "NT SERVICE\<name>", which has no password and no rights but the ones given below;
     /// "LocalSystem" (all rights on the machine), "LocalService" or "NetworkService"; or "DOMAIN\user" or ".\user" with
-    /// `password`.
+    /// `password`. macOS: must be "" (the agent runs as the user who installs it).
     std::string account;
     std::string password;
-    bool autoStart = true;     ///< at boot (delayed, so the network is up); else only when started
+    bool autoStart = true;     ///< at boot (delayed, so the network is up); macOS: at login; else only when started
     bool restartOnFailure = true;
     /// "NAME=value" for the service's environment.
     std::vector<std::string> environment;
@@ -82,10 +84,10 @@ struct Spec {
         std::string path;
         bool write = false;  ///< read and write (and delete) instead of read; a directory's applies to what is in it
     };
-    /// Rights added to the account on existing files and directories. Nothing is taken away from anyone.
+    /// Rights added to the account on existing files and directories. Nothing is taken away from anyone. Windows only.
     std::vector<Access> access;
-    /// Directories to make, if they are missing, readable and writable by the account, Administrators and SYSTEM only.
-    /// One that exists is left as it is (grant it with `access`).
+    /// Directories to make, if they are missing, readable and writable by the account, Administrators and SYSTEM only
+    /// (macOS: mode 0700). One that exists is left as it is (grant it with `access`).
     std::vector<std::string> privateDirectories;
 };
 
