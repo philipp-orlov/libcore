@@ -1,8 +1,8 @@
 # libcore
 
-libcore is the shared foundation under a family of related projects: libsql, librpc, libnosql, libhttp, libbufs, libscript, cortex, and gscope.
+libcore is the shared foundation under a family of related projects: libsql, librpc, libnosql, libhttp, libbufs, libscript, vistrel, and gscope.
 
-Each component is self-contained and depends only on the components listed before it. Everything builds as C++17, except cortex, which is C++20 and uses these components unchanged.
+Each component is self-contained and depends only on the components listed before it. Everything builds as C++17, except vistrel, which is C++20 and uses these components unchanged.
 
 ## What's inside
 

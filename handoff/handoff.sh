@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Continue the libcore unification on a machine with an NVIDIA GPU.
-# Clones (or updates) the eight repositories side by side, builds and tests everything, then builds cortex with the
+# Clones (or updates) the eight repositories side by side, builds and tests everything, then builds vistrel with the
 # CUDA backend and runs its GPU tests, and writes one summary you can paste back.
 #
-#   ./handoff.sh                 # check, fetch, core, consumers, cortex, report
+#   ./handoff.sh                 # check, fetch, core, consumers, vistrel, report
 #   ./handoff.sh check           # prerequisites only
 #   ./handoff.sh fetch core      # any subset of stages, in the order given
 #   ./handoff.sh soak            # long allocation soak (CORE_SOAK_SECONDS, default 600)
@@ -19,8 +19,8 @@
 #   LOCAL_BRANCH  local work branch created from BRANCH           (default: develop/gpu)
 #   JOBS          parallel build jobs                             (default: nproc)
 #   SANITIZERS=1  also build/test libcore under ASan+UBSan and TSan
-#   CUDA_ARCH     CMAKE_CUDA_ARCHITECTURES for cortex             (default: detected with nvidia-smi)
-#   GOLDEN=1      also run cortex's golden tests                  (default: 1)
+#   CUDA_ARCH     CMAKE_CUDA_ARCHITECTURES for vistrel             (default: detected with nvidia-smi)
+#   GOLDEN=1      also run vistrel's golden tests                  (default: 1)
 #   CORE_SOAK_SECONDS  length of the soak stage                (default: 600)
 #
 # Nothing here pushes. Every stage logs to $WS/handoff-results/<stage>.log; a failing stage does not stop the next.
@@ -36,7 +36,7 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 SANITIZERS="${SANITIZERS:-0}"
 GOLDEN="${GOLDEN:-1}"
 RESULTS="$WS/handoff-results"
-REPOS=(libcore libbufs libhttp libnosql librpc libsql gscope cortex)
+REPOS=(libcore libbufs libhttp libnosql librpc libsql gscope vistrel)
 CONSUMERS=(libbufs libhttp libnosql librpc libsql gscope)
 
 mkdir -p "$RESULTS"
@@ -77,9 +77,9 @@ stage_check() {
     local cmake_minor
     cmake_minor=$(cmake --version 2>/dev/null | head -1 | sed -E 's/.* ([0-9]+)\.([0-9]+).*/\1 \2/')
     if [[ -n "$cmake_minor" ]] && (( ${cmake_minor% *} < 3 || (${cmake_minor% *} == 3 && ${cmake_minor#* } < 24) )); then
-        warn "cmake 3.24+ is needed (cortex uses CMAKE_CUDA_ARCHITECTURES with -real/-virtual)"; missing=1
+        warn "cmake 3.24+ is needed (vistrel uses CMAKE_CUDA_ARCHITECTURES with -real/-virtual)"; missing=1
     fi
-    command -v nvcc >/dev/null 2>&1 || warn "nvcc not on PATH: export PATH=/usr/local/cuda/bin:\$PATH (cortex CUDA stage will be skipped)"
+    command -v nvcc >/dev/null 2>&1 || warn "nvcc not on PATH: export PATH=/usr/local/cuda/bin:\$PATH (vistrel CUDA stage will be skipped)"
     if (( missing )); then record check FAIL "see $log"; else record check ok "$(grep -c MISSING "$log") optional tools missing"; fi
 }
 
@@ -185,7 +185,7 @@ stage_consumers() {
     done
 }
 
-# --------------------------------------------------------------------------------------------------------------- cortex
+# --------------------------------------------------------------------------------------------------------------- vistrel
 detect_cuda_arch() {
     if [[ -n "${CUDA_ARCH:-}" ]]; then echo "$CUDA_ARCH"; return; fi
     command -v nvidia-smi >/dev/null 2>&1 || return
@@ -195,36 +195,36 @@ detect_cuda_arch() {
     [[ -n "$last" ]] && echo "${list}${last}-virtual"
 }
 
-stage_cortex() {
-    info "cortex (CPU build, then CUDA build)"
-    if [[ ! -f "$WS/cortex/configs/models/yolo26.yaml" && -f "$WS/cortex/scripts/upstream.env" ]]; then
-        (cd "$WS/cortex" && scripts/fetch_models.sh) >"$RESULTS/cortex-models.log" 2>&1 ||
-            warn "fetch_models.sh failed (see $RESULTS/cortex-models.log)"
+stage_vistrel() {
+    info "vistrel (CPU build, then CUDA build)"
+    if [[ ! -f "$WS/vistrel/configs/models/yolo26.yaml" && -f "$WS/vistrel/scripts/upstream.env" ]]; then
+        (cd "$WS/vistrel" && scripts/fetch_models.sh) >"$RESULTS/vistrel-models.log" 2>&1 ||
+            warn "fetch_models.sh failed (see $RESULTS/vistrel-models.log)"
     fi
-    [[ -f "$WS/cortex/configs/models/yolo26.yaml" ]] ||
+    [[ -f "$WS/vistrel/configs/models/yolo26.yaml" ]] ||
         warn "configs/models/*.yaml missing: unit_optim and unit_engine will fail (cp scripts/upstream.env.example scripts/upstream.env, fill UPSTREAM_MODELS_URL, rerun)"
     local labels="-L fast"
     ((GOLDEN)) && labels="-L fast|golden"
-    build_and_test cortex-cpu "$WS/cortex" "$WS/build/cortex-cpu" "$labels" -- \
-        -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCORTEX_BACKEND_CUDA=OFF -DCORTEX_BUILD_BENCH=OFF
+    build_and_test vistrel-cpu "$WS/vistrel" "$WS/build/vistrel-cpu" "$labels" -- \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVISTREL_BACKEND_CUDA=OFF -DVISTREL_BUILD_BENCH=OFF
     if ! command -v nvcc >/dev/null 2>&1; then
-        record cortex-cuda skipped "nvcc not found (export PATH=/usr/local/cuda/bin:\$PATH)"
+        record vistrel-cuda skipped "nvcc not found (export PATH=/usr/local/cuda/bin:\$PATH)"
         return
     fi
     local arch
     arch=$(detect_cuda_arch)
     if [[ -z "$arch" ]]; then
-        record cortex-cuda skipped "no GPU visible to nvidia-smi and CUDA_ARCH not set"
+        record vistrel-cuda skipped "no GPU visible to nvidia-smi and CUDA_ARCH not set"
         return
     fi
-    info "cortex CUDA, CMAKE_CUDA_ARCHITECTURES=$arch"
-    build_and_test cortex-cuda "$WS/cortex" "$WS/build/cortex-cuda" "$labels" -- \
-        -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCORTEX_BACKEND_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=$arch" -DCORTEX_BUILD_BENCH=ON
+    info "vistrel CUDA, CMAKE_CUDA_ARCHITECTURES=$arch"
+    build_and_test vistrel-cuda "$WS/vistrel" "$WS/build/vistrel-cuda" "$labels" -- \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVISTREL_BACKEND_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=$arch" -DVISTREL_BUILD_BENCH=ON
     # The CUDA feature probe and the backend parity binary, verbose, for the record.
-    for t in cortex_cuda_features cortex_test_backend_parity; do
+    for t in vistrel_cuda_features vistrel_test_backend_parity; do
         local bin
-        bin=$(find "$WS/build/cortex-cuda" -type f -name "$t" -perm -u+x 2>/dev/null | head -1)
-        [[ -n "$bin" ]] && { echo "### $t"; "$bin" 2>&1 | tail -40; } >>"$RESULTS/cortex-cuda-detail.log"
+        bin=$(find "$WS/build/vistrel-cuda" -type f -name "$t" -perm -u+x 2>/dev/null | head -1)
+        [[ -n "$bin" ]] && { echo "### $t"; "$bin" 2>&1 | tail -40; } >>"$RESULTS/vistrel-cuda-detail.log"
     done
 }
 
@@ -271,12 +271,12 @@ stage_report() {
 }
 
 stages=("$@")
-((${#stages[@]})) || stages=(check fetch core consumers cortex report)
+((${#stages[@]})) || stages=(check fetch core consumers vistrel report)
 : >"$RESULTS/failures.txt"
 for s in "${stages[@]}"; do
     case "$s" in
-        check|fetch|core|consumers|cortex|soak|report) "stage_$s" ;;
-        *) echo "unknown stage: $s (check fetch core consumers cortex soak report)"; exit 2 ;;
+        check|fetch|core|consumers|vistrel|soak|report) "stage_$s" ;;
+        *) echo "unknown stage: $s (check fetch core consumers vistrel soak report)"; exit 2 ;;
     esac
 done
 [[ " ${stages[*]} " == *" report "* ]] || stage_report

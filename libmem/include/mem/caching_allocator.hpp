@@ -11,7 +11,7 @@
 //     free idle segments and retry before it fails;
 //   * one pool per stream (blocks are only reused by the stream that freed them) and a deferred-free list for
 //     blocks used by other streams until their events are done (reclaimDeferred).
-// Not thread safe by itself: wrap in a mutex (cortex does) or use one per device/thread.
+// Not thread safe by itself: wrap in a mutex (vistrel does) or use one per device/thread.
 #pragma once
 
 #include <cstddef>
