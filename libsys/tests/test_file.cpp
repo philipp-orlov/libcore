@@ -53,6 +53,24 @@ extern "C" int __wrap_fsync(int fd) {
     }
     return __real_fsync(fd);
 }
+#if defined(__APPLE__)
+// On macOS a sync goes to F_FULLFSYNC first: the program's own fcntl fails it for a directory the same way.
+#include <cstdarg>
+#include <fcntl.h>
+extern "C" int fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    void* const arg = va_arg(ap, void*);  // every fcntl argument fits a pointer's slot; unused where there is none
+    va_end(ap);
+    struct stat st;
+    if (cmd == F_FULLFSYNC && g_failDirectorySync && ::fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EIO;
+        return -1;
+    }
+    static const auto real = reinterpret_cast<int (*)(int, int, ...)>(::dlsym(RTLD_NEXT, "fcntl"));
+    return real(fd, cmd, arg);
+}
+#endif
 #endif
 
 TEST(readWriteResizeSyncRoundTrip) {

@@ -375,6 +375,24 @@ void advise(const Mapping& m, std::size_t offset, std::size_t length, Advice a) 
 
 #else  // ---------------------------------------------------------- POSIX ---
 
+namespace {
+
+/// fsync, which on macOS hands the data to the drive but leaves it in the drive's write cache: there F_FULLFSYNC
+/// flushes that cache too, so the data survives a power loss. A file system that cannot do F_FULLFSYNC (some
+/// network ones) gets the plain fsync.
+int syncToDisk(int fd) noexcept
+{
+#if defined(__APPLE__)
+    if (::fcntl(fd, F_FULLFSYNC) == 0)
+        return 0;
+    if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY)
+        return -1;
+#endif
+    return ::fsync(fd);
+}
+
+}  // namespace
+
 FileHandle openFile(const std::filesystem::path& path, bool readOnly, bool create,
                     bool exclusiveCreate, bool lock, bool, unsigned mode)
 {
@@ -422,7 +440,7 @@ FileHandle openFile(const std::filesystem::path& path, bool readOnly, bool creat
         const int directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (directory >= 0) {
             // EINVAL: some filesystems cannot sync a directory; the name is as durable as it gets.
-            if (::fsync(directory) != 0 && errno != EINVAL) {
+            if (syncToDisk(directory) != 0 && errno != EINVAL) {
                 const int saved = errno;
                 ::close(directory);
                 ::close(fd);
@@ -481,7 +499,7 @@ void syncFile(FileHandle fd, bool metadata)
     int rc;
     do
 #if defined(__APPLE__)
-        (void)metadata, rc = ::fsync(fd);  // macOS has no fdatasync
+        (void)metadata, rc = syncToDisk(fd);  // macOS has no fdatasync
 #else
         rc = metadata ? ::fsync(fd) : ::fdatasync(fd);
 #endif
@@ -572,7 +590,7 @@ void replaceFile(const std::filesystem::path& source, const std::filesystem::pat
     const int directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0)
         fail(Fault::IoError, "open parent directory");
-    const int result = ::fsync(directory);
+    const int result = syncToDisk(directory);
     const int saved = errno;
     ::close(directory);
     if (result != 0) {
