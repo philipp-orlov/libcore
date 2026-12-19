@@ -15,7 +15,7 @@ side-channel defects.
 | `crypt/ed25519.hpp` | Ed25519 key from a seed, sign, strict verify | RFC 8032 |
 | `crypt/chacha.hpp` | ChaCha20, Poly1305, the AEAD, `chacha20-poly1305@openssh.com` | RFC 8439, OpenSSH PROTOCOL.chacha20poly1305 |
 | `crypt/hmac.hpp` | HMAC over `hash::Sha1`, `hash::Sha256`, `hash::Sha512` | RFC 2104 |
-| `crypt/aes.hpp` | AES-128 and AES-256 in CTR and GCM, with processor instructions only. `aesAvailable()` tells if the processor has them. | FIPS 197, SP 800-38A, SP 800-38D |
+| `crypt/aes.hpp` | AES-128 and AES-256 in CTR, CBC (no padding) and GCM, with processor instructions only. `aesAvailable()` tells if the processor has them. | FIPS 197, SP 800-38A, SP 800-38D |
 | `crypt/bignum.hpp` | `BigModulus`: arithmetic modulo an odd number of up to 8192 bits, for public values only | — |
 | `crypt/rsa.hpp` | RSASSA-PKCS1-v1_5 verification, SHA-256 and SHA-512, 2048 to 8192 bits | RFC 8017 |
 | `crypt/p256.hpp`, `crypt/p384.hpp`, `crypt/p521.hpp` | ECDSA verification: P-256 with SHA-256, P-384 with SHA-384, P-521 with SHA-512 | FIPS 186-5 |

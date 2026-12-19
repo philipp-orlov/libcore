@@ -18,5 +18,7 @@ struct AesKey
 void aesExpandKey(AesKey& key, const u8* bytes, std::size_t size) noexcept;
 /// Encrypts `blocks` blocks of 16 bytes, each alone (ECB). `out` can be `in`.
 void aesEncryptBlocks(const AesKey& key, u8* out, const u8* in, std::size_t blocks) noexcept;
+/// Decrypts `blocks` blocks of 16 bytes, each alone (ECB). `out` can be `in`.
+void aesDecryptBlocks(const AesKey& key, u8* out, const u8* in, std::size_t blocks) noexcept;
 
 }  // namespace crypto::detail

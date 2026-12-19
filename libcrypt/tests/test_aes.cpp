@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // AES-CTR against SP 800-38A (F.5.1 and F.5.5) and values of Python's cryptography module for a counter that wraps,
-// a carry in the counter and a long stream. AES-GCM against the GCM specification and values of the same module.
+// a carry in the counter and a long stream. AES-CBC against SP 800-38A (F.2.1 to F.2.6) and a value of OpenSSL for a long
+// chain. AES-GCM against the GCM specification and values of the same module.
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -68,6 +69,48 @@ TEST(longStream)
         plain[i] = std::uint8_t(i * 5 + 1);
     const std::string cipher = ctr(kKey256, kCounter, plain, 77);
     CHECK_EQ(cipher.substr(cipher.size() - 64), std::string("32b81698aff1b98c2e526a796a3ac78fe109f8bb89a8abae6489825db7fa9a39"));
+}
+
+TEST(cbc)
+{
+    const Bytes plain = unhex(kPlain), iv = unhex("000102030405060708090a0b0c0d0e0f");
+    const struct
+    {
+        const char *key, *cipher;
+    } rows[] = {
+        {kKey128, "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2"
+                  "73bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7"},
+        {kKey256, "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d"
+                  "39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b"},
+    };
+    for (const auto& row : rows) {
+        const Bytes key = unhex(row.key);
+        // In pieces of 1 to 4 blocks: each call continues the chain. The last rounds work in place.
+        for (std::size_t piece = 16; piece <= 64; piece += 16) {
+            crypto::AesCbc encryptor(key.data(), key.size(), iv.data()), decryptor(key.data(), key.size(), iv.data());
+            Bytes cipher(plain.size()), opened(plain.size());
+            for (std::size_t at = 0; at < plain.size(); at += piece) {
+                encryptor.encrypt(cipher.data() + at, plain.data() + at, std::min(piece, plain.size() - at));
+                decryptor.decrypt(opened.data() + at, cipher.data() + at, std::min(piece, plain.size() - at));
+            }
+            CHECK_EQ(hex(cipher), std::string(row.cipher));
+            CHECK(opened == plain);
+        }
+        Bytes data = plain;
+        crypto::AesCbc(key.data(), key.size(), iv.data()).encrypt(data.data(), data.data(), data.size());
+        CHECK_EQ(hex(data), std::string(row.cipher));
+        crypto::AesCbc(key.data(), key.size(), iv.data()).decrypt(data.data(), data.data(), data.size());
+        CHECK(data == plain);
+    }
+    // A long chain.
+    Bytes data(1008);
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = std::uint8_t(i * 5 + 1);
+    const Bytes original = data, key = unhex(kKey256);
+    crypto::AesCbc(key.data(), key.size(), iv.data()).encrypt(data.data(), data.data(), data.size());
+    CHECK_EQ(hex(data).substr(2 * data.size() - 64), std::string("12f4867c9a949c4e6d6447e3f150dd2d7c431e8ee55568bb74ece93784f274e1"));
+    crypto::AesCbc(key.data(), key.size(), iv.data()).decrypt(data.data(), data.data(), data.size());
+    CHECK(data == original);
 }
 
 TEST(gcm)

@@ -111,6 +111,43 @@ CRYPT_AES_TARGET void aesEncryptBlocks(const AesKey& key, u8* out, const u8* in,
 #endif
 }
 
+CRYPT_AES_TARGET void aesDecryptBlocks(const AesKey& key, u8* out, const u8* in, std::size_t blocks) noexcept
+{
+    // The equivalent inverse cipher (FIPS 197, section 5.3.5): the round keys in the opposite order, the middle ones
+    // through InvMixColumns.
+#if defined(CRYPT_AES_ARM)
+    uint8x16_t inverse[15];
+    inverse[0] = vld1q_u8(key.round[key.rounds]);
+    for (int r = 1; r < key.rounds; ++r)
+        inverse[r] = vaesimcq_u8(vld1q_u8(key.round[key.rounds - r]));
+    inverse[key.rounds] = vld1q_u8(key.round[0]);
+    for (; blocks; --blocks, in += 16, out += 16) {
+        uint8x16_t state = vld1q_u8(in);
+        for (int r = 0; r < key.rounds - 1; ++r)
+            state = vaesimcq_u8(vaesdq_u8(state, inverse[r]));
+        state = veorq_u8(vaesdq_u8(state, inverse[key.rounds - 1]), inverse[key.rounds]);
+        vst1q_u8(out, state);
+    }
+    secureClear(inverse, sizeof inverse);
+#elif defined(CRYPT_AES_X64)
+    __m128i inverse[15];
+    inverse[0] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.round[key.rounds]));
+    for (int r = 1; r < key.rounds; ++r)
+        inverse[r] = _mm_aesimc_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(key.round[key.rounds - r])));
+    inverse[key.rounds] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.round[0]));
+    for (; blocks; --blocks, in += 16, out += 16) {
+        __m128i state = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in)), inverse[0]);
+        for (int r = 1; r < key.rounds; ++r)
+            state = _mm_aesdec_si128(state, inverse[r]);
+        state = _mm_aesdeclast_si128(state, inverse[key.rounds]);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), state);
+    }
+    secureClear(inverse, sizeof inverse);
+#else
+    (void)key, (void)out, (void)in, (void)blocks;
+#endif
+}
+
 namespace {
 
 /// The 127-bit product of two polynomials over GF(2) of 64 coefficients each: one instruction of the processor.
@@ -243,6 +280,55 @@ void AesCtr::crypt(std::uint8_t* out, const std::uint8_t* in, std::size_t size) 
         left_ -= n;
     }
     secureClear(&key, sizeof key);
+}
+
+// ---- CBC
+
+AesCbc::AesCbc(const std::uint8_t* key, std::size_t keyBytes, const std::uint8_t* iv) noexcept
+{
+    detail::AesKey expanded;
+    detail::aesExpandKey(expanded, key, keyBytes);
+    std::memcpy(roundKeys_, expanded.round, sizeof roundKeys_);
+    rounds_ = expanded.rounds;
+    std::memcpy(chain_, iv, sizeof chain_);
+    secureClear(&expanded, sizeof expanded);
+}
+
+AesCbc::~AesCbc()
+{
+    secureClear(roundKeys_, sizeof roundKeys_);
+    secureClear(chain_, sizeof chain_);
+}
+
+void AesCbc::encrypt(std::uint8_t* out, const std::uint8_t* in, std::size_t size) noexcept
+{
+    detail::AesKey key;
+    std::memcpy(key.round, roundKeys_, sizeof roundKeys_);
+    key.rounds = rounds_;
+    for (; size >= 16; out += 16, in += 16, size -= 16) {
+        for (int i = 0; i < 16; ++i)
+            chain_[i] ^= in[i];
+        detail::aesEncryptBlocks(key, chain_, chain_, 1);
+        std::memcpy(out, chain_, 16);
+    }
+    secureClear(&key, sizeof key);
+}
+
+void AesCbc::decrypt(std::uint8_t* out, const std::uint8_t* in, std::size_t size) noexcept
+{
+    detail::AesKey key;
+    std::memcpy(key.round, roundKeys_, sizeof roundKeys_);
+    key.rounds = rounds_;
+    std::uint8_t cipher[16], block[16];
+    for (; size >= 16; out += 16, in += 16, size -= 16) {
+        std::memcpy(cipher, in, 16);  // `out` can be `in`
+        detail::aesDecryptBlocks(key, block, cipher, 1);
+        for (int i = 0; i < 16; ++i)
+            out[i] = std::uint8_t(block[i] ^ chain_[i]);
+        std::memcpy(chain_, cipher, 16);
+    }
+    secureClear(&key, sizeof key);
+    secureClear(block, sizeof block);
 }
 
 // ---- GCM
