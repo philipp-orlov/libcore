@@ -47,6 +47,12 @@ void vmUnmap(void* base, std::size_t bytes) noexcept;
 // (macOS). Partial pages at either end are left alone, so neighbours that share them are never clobbered.
 void vmDiscard(void* p, std::size_t bytes) noexcept;
 
+// As vmMap, for a table of which most pages are never touched. Windows counts every committed page against the limit of
+// the system, touched or not: there a page gets its memory at the first access. Such memory cannot be given to a system
+// call before that (the call fails instead). Unmap with vmUnmapSparse.
+VmRegion vmMapSparse(std::size_t bytes);
+void vmUnmapSparse(VmRegion region) noexcept;
+
 // Reserve address space with no access, commit later. vmReserve throws like vmMap.
 VmRegion vmReserve(std::size_t bytes);
 void vmCommit(void* p, std::size_t bytes);

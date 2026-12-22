@@ -175,6 +175,10 @@ void vmDiscard(void* p, std::size_t bytes) noexcept {
     (void)::madvise(reinterpret_cast<void*>(first), last - first, MADV_DONTNEED);
 }
 
+// (An untouched page costs nothing on these systems.)
+VmRegion vmMapSparse(std::size_t bytes) { return vmMap(bytes); }
+void vmUnmapSparse(VmRegion region) noexcept { vmUnmap(region); }
+
 VmRegion vmReserve(std::size_t bytes) {
     const std::size_t rounded = roundUpToPage(bytes);
     void* p = ::mmap(nullptr, rounded, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -291,8 +295,64 @@ VmRegion vmMapAligned(std::size_t bytes, std::size_t alignment) {
         throw base::Error(base::Code::ResourceExhausted, "aligned VirtualAlloc failed");
     return r;
 }
-void vmUnmap(void* base, std::size_t) noexcept { if (base) ::VirtualFree(base, 0, MEM_RELEASE); }
+void vmUnmap(void* base, std::size_t bytes) noexcept {
+    // The end of a mapping cannot be released alone: its pages go back, its addresses with the rest of the mapping.
+    if (base && !::VirtualFree(base, 0, MEM_RELEASE))
+        ::VirtualFree(base, bytes, MEM_DECOMMIT);
+}
 void vmUnmap(VmRegion region) noexcept { vmUnmap(region.base, region.bytes); }
+
+namespace {
+struct SparseRange {
+    std::atomic<std::uintptr_t> base{0}, end{0};
+};
+SparseRange g_sparse[64];
+
+// The first access to a part of a sparse mapping: the part gets its memory, and the access runs again.
+LONG CALLBACK onSparseAccess(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD& r = *e->ExceptionRecord;
+    if (r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 || r.ExceptionInformation[0] > 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const std::uintptr_t at = r.ExceptionInformation[1];
+    for (const SparseRange& s : g_sparse) {
+        const std::uintptr_t base = s.base.load(std::memory_order_acquire), end = s.end.load(std::memory_order_acquire);
+        if (at < base || at >= end)
+            continue;
+        const std::uintptr_t from = at & ~std::uintptr_t{0xFFFF};   // (mappings start at a multiple of 64 KiB)
+        const std::uintptr_t to = from + 0x10000 < end ? from + 0x10000 : end;
+        return ::VirtualAlloc(reinterpret_cast<void*>(from), to - from, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                                                    : EXCEPTION_CONTINUE_SEARCH;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+}  // namespace
+
+VmRegion vmMapSparse(std::size_t bytes) {
+    static const bool handled = ::AddVectoredExceptionHandler(1, onSparseAccess) != nullptr;
+    if (!handled || bytes == 0)
+        return vmMap(bytes);
+    const VmRegion r = vmReserve(bytes);
+    const auto base = reinterpret_cast<std::uintptr_t>(r.base);
+    for (SparseRange& s : g_sparse) {
+        std::uintptr_t none = 0;
+        if (s.base.compare_exchange_strong(none, base, std::memory_order_acq_rel)) {
+            s.end.store(base + r.bytes, std::memory_order_release);
+            return r;
+        }
+    }
+    vmCommit(r.base, r.bytes);   // no room in the table: an ordinary mapping
+    return r;
+}
+void vmUnmapSparse(VmRegion region) noexcept {
+    for (SparseRange& s : g_sparse)
+        if (region.base && s.base.load(std::memory_order_acquire) == reinterpret_cast<std::uintptr_t>(region.base)) {
+            s.end.store(0, std::memory_order_release);
+            s.base.store(0, std::memory_order_release);
+            break;
+        }
+    vmUnmap(region);
+}
+
 void vmDiscard(void* p, std::size_t bytes) noexcept {
     const std::uintptr_t sp = pageSize();
     const auto at = reinterpret_cast<std::uintptr_t>(p);

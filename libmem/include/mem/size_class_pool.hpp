@@ -62,8 +62,8 @@ public:
     void release(Block block) noexcept;
     // The block, grown or shrunk to hold `minBytes`, without a copy: the same block when both sizes are in one class;
     // a large block given new pages or a shorter mapping (Linux: mremap; macOS: the pages after it, or mach_vm_remap.
-    // The page tables move, not the bytes; the address may change). Other systems but Windows grow a large block only
-    // where it is. An empty block when it cannot be done this way; `block` is then untouched and still the caller's.
+    // The page tables move, not the bytes; the address may change). Other systems grow a large block only where
+    // it is, and Windows only shrinks one. An empty block when it cannot be done this way; `block` is then untouched and still the caller's.
     // Contents up to the smaller of the two sizes are kept.
     Block tryResize(Block block, std::size_t minBytes) noexcept;
 

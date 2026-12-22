@@ -11,6 +11,10 @@
 #include "sys/shm.hpp"
 #include "sys/vm.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 TEST(mapIsZeroedPageAlignedAndRounded) {
     const std::size_t page = sys::pageSize();
     sys::VmRegion r = sys::vmMap(1);
@@ -131,6 +135,22 @@ TEST(reserveCommit) {
     static_cast<char*>(r.base)[100] = 42;
     CHECK_EQ(static_cast<char*>(r.base)[100], 42);
     sys::vmUnmap(r);
+}
+
+TEST(sparseMapReadsAsZeroAndKeepsWhatIsWritten) {
+    const std::size_t bytes = std::size_t(8) << 20;
+    sys::VmRegion r = sys::vmMapSparse(bytes);
+    auto* b = static_cast<unsigned char*>(r.base);
+    CHECK_EQ(int(b[bytes - 1]), 0);
+    b[3 << 20] = 42;
+    CHECK_EQ(int(b[3 << 20]), 42);
+    CHECK_EQ(int(b[(3 << 20) + 1]), 0);
+#if defined(_WIN32)
+    MEMORY_BASIC_INFORMATION info{};
+    CHECK(::VirtualQuery(b + (1 << 20), &info, sizeof info) != 0);
+    CHECK_EQ(info.State, DWORD(MEM_RESERVE));   // nothing touched it
+#endif
+    sys::vmUnmapSparse(r);
 }
 
 TEST(errnoMessageIsThreadSafeText) {

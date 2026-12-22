@@ -72,6 +72,15 @@ bool movePages(void* from, std::size_t oldBytes, std::size_t newBytes, void* to)
     return false;
 #endif
 }
+#else
+// A part of a mapping cannot be released there: a shrink gives the pages past the new end back and keeps their addresses.
+bool resizeInPlace(void* p, std::size_t oldBytes, std::size_t newBytes) noexcept {
+    if (newBytes > oldBytes)
+        return false;
+    sys::vmUnmap(static_cast<char*>(p) + newBytes, oldBytes - newBytes);
+    return true;
+}
+bool movePages(void*, std::size_t, std::size_t, void*) noexcept { return false; }
 #endif
 }  // namespace
 
@@ -88,7 +97,7 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
         // One mapping for the slab registries of all the classes (virtual memory: a class that maps no slab touches none
         // of it), and one source of slabs for the classes whose slabs are of the common size.
         const std::size_t registryEntries = SlabPool::registryEntries(options_.maxSlabsPerClass);
-        const sys::VmRegion reg = sys::vmMap(smallCount_ * registryEntries * sizeof(std::atomic<std::uintptr_t>));
+        const sys::VmRegion reg = sys::vmMapSparse(smallCount_ * registryEntries * sizeof(std::atomic<std::uintptr_t>));
         registries_ = reg.base;
         registriesBytes_ = reg.bytes;
         slabSource_.reset(new SlabSource(options_.slabBytes));
@@ -120,7 +129,7 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
             for (std::size_t i = 0; i < built; ++i)
                 arr[i].~SlabPool();
             ::operator delete(smallStorage_);
-            sys::vmUnmap(registries_, registriesBytes_);
+            sys::vmUnmapSparse({registries_, registriesBytes_});
             throw;
         }
     }
@@ -144,7 +153,7 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
         while (radixShift_ < 16 && (std::size_t{1} << (radixShift_ + 1)) <= table_.bytesOf(firstLargeClass_))
             ++radixShift_;
     radixTop_ = std::size_t{1} << (kAddressBits - kLeafBits - radixShift_);
-    const sys::VmRegion rt = sys::vmMap(radixTop_ * sizeof(std::atomic<std::atomic<std::uint8_t>*>));
+    const sys::VmRegion rt = sys::vmMapSparse(radixTop_ * sizeof(std::atomic<std::atomic<std::uint8_t>*>));
     radix_ = static_cast<std::atomic<std::atomic<std::uint8_t>*>*>(rt.base);   // zero == no leaf
     radixBytes_ = rt.bytes;
     const sys::VmRegion sr = sys::vmMap(stripeCount_ * sizeof(LargeStripe));
@@ -155,7 +164,7 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
     const std::size_t indexBytes = sys::roundUpToPage(cap * sizeof(IndexEntry));
     const std::size_t freeSlotsBytes = sys::roundUpToPage(maxLarge * sizeof(std::uint32_t));
     const std::size_t perStripe = entriesBytes + indexBytes + freeSlotsBytes;
-    const sys::VmRegion tables = sys::vmMap(stripeCount_ * perStripe);
+    const sys::VmRegion tables = sys::vmMapSparse(stripeCount_ * perStripe);
     tables_ = tables.base;
     tablesBytes_ = tables.bytes;
     for (std::size_t k = 0; k < stripeCount_; ++k) {
@@ -175,18 +184,18 @@ SizeClassPool::~SizeClassPool() {
                 sys::vmUnmap(st.entries[i].ptr, st.entries[i].bytes);
         st.~LargeStripe();
     }
-    sys::vmUnmap(tables_, tablesBytes_);
+    sys::vmUnmapSparse({tables_, tablesBytes_});
     sys::vmUnmap(stripes_, stripeBytes_);
     for (std::size_t t = 0; t < radixTop_; ++t)
         if (auto* leaf = radix_[t].load(std::memory_order_relaxed))
             sys::vmUnmap(leaf, kRadixLeaf);
-    sys::vmUnmap(radix_, radixBytes_);
+    sys::vmUnmapSparse({radix_, radixBytes_});
     auto* arr = static_cast<SlabPool*>(smallStorage_);
     for (std::size_t i = 0; i < smallCount_; ++i)
         arr[i].~SlabPool();
     ::operator delete(smallStorage_);
     if (registries_)
-        sys::vmUnmap(registries_, registriesBytes_);
+        sys::vmUnmapSparse({registries_, registriesBytes_});
 }
 
 SizeClassPool& SizeClassPool::global() {
@@ -619,7 +628,10 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
         return {};
     if (from == to)
         return block;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    if (to > from)   // only a shrink is done there
+        return {};
+#endif
     if (from < firstLargeClass_ || to < firstLargeClass_)
         return {};
     const std::size_t k = stripeOf(block.data);
@@ -648,25 +660,25 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
         }
     }
     if (ok && newBytes != oldBytes) {
-        void* q = resizeInPlace(e.ptr, oldBytes, newBytes) ? e.ptr : MAP_FAILED;   // in place first: no new address to record
-        if (q == MAP_FAILED && newBytes > oldBytes) {
+        void* q = resizeInPlace(e.ptr, oldBytes, newBytes) ? e.ptr : nullptr;   // in place first: no new address to record
+        if (q == nullptr && newBytes > oldBytes) {
             // Elsewhere: a place reserved first, recorded as this stripe's, then the pages moved onto it, so that a
             // failure at any step leaves the block where it was.
             const sys::VmRegion r = sys::tryVmMap(newBytes);
-            q = MAP_FAILED;
+            q = nullptr;
             if (r.base) {
                 if (radixCovers(r.base))
                     setOwner(r.base, k);
                 if (stripeOf(r.base) == k)
-                    q = movePages(e.ptr, oldBytes, newBytes, r.base) ? r.base : MAP_FAILED;
-                if (q == MAP_FAILED) {
+                    q = movePages(e.ptr, oldBytes, newBytes, r.base) ? r.base : nullptr;
+                if (q == nullptr) {
                     if (radixCovers(r.base) && stripeOf(r.base) == k)
                         setOwner(r.base, kNone);
                     sys::vmUnmap(r);
                 }
             }
         }
-        if (q == MAP_FAILED) {
+        if (q == nullptr) {
             if (newBytes > oldBytes)
                 mapped_.fetch_sub(newBytes - oldBytes, std::memory_order_relaxed);
             ok = false;
@@ -688,9 +700,6 @@ SizeClassPool::Block SizeClassPool::tryResize(Block block, std::size_t minBytes)
     insertLarge(st, e);   // (as it was, when it could not be done)
     setOwner(e.ptr, k);   // `eraseLarge` let go of the address; its leaf is there, so this cannot fail
     return ok ? Block{moved, capacity} : Block{};
-#else
-    return {};
-#endif
 }
 
 void SizeClassPool::prewarm(std::size_t cls, std::size_t blocks) noexcept {
