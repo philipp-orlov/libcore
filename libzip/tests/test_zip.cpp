@@ -3,8 +3,11 @@
 
 // zip::Stream and the one-shot forms: round trips in each format, streaming in pieces, several gzip members, a
 // cap that stops a bomb, corrupt input, CRC-32.
+#include <algorithm>
+#include <cstdlib>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "mini_test.hpp"
 #include "zip/zip.hpp"
@@ -135,6 +138,117 @@ TEST(oneShotAndStreamsAgree)
         CHECK(zip::inflate(f, streamed, again) == zip::Status::Ok);
         CHECK(again == text);
     }
+}
+
+TEST(largeDataOfEveryKindRoundTrips)
+{
+    // Repeats and data that does not compress go another way than other data, and what changes on the way goes both.
+    std::mt19937 rng(11);
+    const auto noise = [&](std::size_t n) {
+        std::string s(n, '\0');
+        for (char& c : s)
+            c = char(rng());
+        return s;
+    };
+    const auto words = [&](std::size_t n) {
+        std::string s;
+        while (s.size() < n)
+            s += "word" + std::to_string(rng() % 5000) + (rng() % 9 ? " " : "\n");
+        s.resize(n);
+        return s;
+    };
+    const auto repeat = [&](std::size_t period, std::size_t n) {
+        std::string s = noise(period);
+        while (s.size() < n)
+            s += s.substr(0, std::min(s.size(), n - s.size()));
+        return s;
+    };
+    std::vector<std::string> all = {std::string(1 << 20, '\0'), noise(400000), words(400000)};
+    for (std::size_t period : {1, 2, 3, 7, 8, 45, 258, 4000, 32767, 32768, 32769, 70000})
+        all.push_back(repeat(period, 300000 + period));
+    for (std::size_t tail : {0, 1, 2, 3, 15, 16, 17, 259, 260, 261})
+        all.push_back(std::string(262144 + tail, 'x') + words(tail));
+    all.push_back(std::string(300000, 'a') + words(300000));
+    all.push_back(noise(300000) + words(5000) + std::string(300000, 'b') + noise(100));
+    all.push_back(words(5000) + std::string(600000, 'c'));
+    all.push_back(words(1100000));  // several parts, and several blocks in each
+    all.push_back(words(300000) + noise(300000) + std::string(300000, 'd') + words(524288));
+    for (int k = 0; k < 40; ++k) {
+        std::string s;
+        while (s.size() < 262144)
+            switch (rng() % 3) {
+                case 0: s += repeat(1 + rng() % 300, 1 + rng() % 60000); break;
+                case 1: s += noise(rng() % 20000); break;
+                default: s += words(rng() % (k % 2 ? 300 : 30000)); break;
+            }
+        all.push_back(s);
+    }
+    for (const std::string& data : all)
+        for (zip::Format f : {zip::Format::Zlib, zip::Format::Gzip, zip::Format::Raw})
+            for (int run : {1, 5, 6, 9, -1, -6, -9}) {  // the level; negative: in parts, on threads
+                zip::Options o;
+                o.level = std::abs(run);
+                o.threads = run < 0 ? 4 : 0;
+                std::string z = "before", back;
+                CHECK(zip::deflate(f, data, z, o) == zip::Status::Ok);
+                CHECK(z.compare(0, 6, "before") == 0);
+                z.erase(0, 6);
+                if (run < 0) {
+                    std::string alone;
+                    o.threads = 1;
+                    CHECK(zip::deflate(f, data, alone, o) == zip::Status::Ok);
+                    CHECK(alone == z);  // the number of threads changes nothing
+                }
+                CHECK(z.size() < data.size() + data.size() / 1000 + 100);
+                CHECK(zip::inflate(f, z, back) == zip::Status::Ok);
+                CHECK(back == data);
+                // (zlib reads it too, and finds the checksum and the headers right.)
+                std::string streamed;
+                auto in = zip::Stream::inflater(f);
+                CHECK(in->write(z.data(), z.size(), zip::Flush::Finish, streamed) == zip::Status::End);
+                CHECK(streamed == data);
+            }
+}
+
+TEST(smallDataOfEverySizeRoundTrips)
+{
+    std::mt19937 rng(23);
+    std::vector<std::string> kinds(6);
+    std::string& words = kinds[0];
+    while (words.size() < 70000)
+        words += "word" + std::to_string(rng() % 500) + (rng() % 9 ? " " : "\n");
+    for (int i = 0; i < 70000; ++i) {
+        kinds[1] += char(rng());                         // nothing repeats
+        kinds[2] += 'x';                                 // one long match
+        kinds[3] += char(i);                             // every byte as often as the others
+        kinds[4] += "abc"[rng() % 3];                    // short matches everywhere
+        char halved = 'a';  // counts that halve: the longest codes
+        while (halved < 'y' && rng() % 2)
+            ++halved;
+        kinds[5] += halved;
+    }
+    std::vector<std::size_t> sizes = {32767, 32768, 32769, 32780, 65532, 65535, 65536, 65537};
+    for (std::size_t n = 0; n <= 600; ++n)
+        sizes.push_back(n);
+    for (int i = 0; i < 100; ++i)
+        sizes.push_back(rng() % 65536);
+    std::string mixed;  // what it holds changes all the time: several blocks, some of them stored
+    for (std::size_t i = 0; mixed.size() < 70000; ++i)
+        mixed += kinds[i % 3].substr(rng() % 50000, 5000 + rng() % 4000);
+    kinds.push_back(mixed);
+    for (const std::string& kind : kinds)
+        for (const std::size_t n : sizes)
+            for (zip::Format f : {zip::Format::Zlib, zip::Format::Gzip, zip::Format::Raw}) {
+                const std::string data = kind.substr(rng() % 1000, n);
+                std::string z, back, streamed;
+                CHECK(zip::deflate(f, data, z) == zip::Status::Ok);
+                CHECK(z.size() <= data.size() + 24 + data.size() / 5000 * 5);  // (blocks that grow are stored)
+                CHECK(zip::inflate(f, z, back) == zip::Status::Ok);
+                CHECK(back == data);
+                auto in = zip::Stream::inflater(f);  // (zlib)
+                CHECK(in->write(z.data(), z.size(), zip::Flush::Finish, streamed) == zip::Status::End);
+                CHECK(streamed == data);
+            }
 }
 
 TEST(brotliRoundTripsAndStreams)

@@ -50,6 +50,54 @@ TEST(aFloatNeedsFewerDigitsThanTheDoubleItWidensTo) {
     CHECK_EQ(digits(base::shortestDigits(3.14159274f)), std::string("31415927"));
 }
 
+// Against the digits a search with snprintf and strtod finds: as few, and as near to the number.
+TEST(shortestDigitsAreAsFewAndAsNearAsASearchFinds) {
+    std::mt19937_64 random(99);
+    const auto check = [](double v) {
+        if (!std::isfinite(v) || v <= 0)
+            return;
+        const base::ShortestDigits d = base::shortestDigits(v);
+        char buffer[64];
+        int precision = 0;
+        for (; precision < 17; ++precision) {
+            std::snprintf(buffer, sizeof buffer, "%.*e", precision, v);
+            if (std::strtod(buffer, nullptr) == v)
+                break;
+        }
+        std::string found;
+        for (const char* p = buffer; *p != 'e'; ++p)
+            if (*p != '.')
+                found += *p;
+        while (found.size() > 1 && found.back() == '0')
+            found.pop_back();
+        CHECK_EQ(rebuilt(d), v);
+        CHECK(d.count <= static_cast<int>(found.size()));  // (fewer when the nearest of that length does not read back)
+        if (d.count == static_cast<int>(found.size()))
+            CHECK_EQ(digits(d), found);
+        CHECK(d.count == 1 || d.digits[d.count - 1] != '0');
+    };
+    for (int e = -1074; e < 1024; ++e) {  // the powers of two and what is beside them
+        const double v = std::ldexp(1.0, e);
+        check(v);
+        check(std::nextafter(v, 0.0));
+        check(std::nextafter(v, 1e308));
+    }
+    for (int e = -323; e <= 308; ++e) {
+        const double v = std::strtod(("1e" + std::to_string(e)).c_str(), nullptr);
+        check(v);
+        check(std::nextafter(v, 0.0));
+        check(v * 7);
+    }
+    for (int i = 0; i < 20000; ++i) {
+        const std::uint64_t bits = random() >> 1;
+        double v;
+        std::memcpy(&v, &bits, sizeof v);
+        check(v);
+        check(static_cast<double>(random() >> (random() & 63)) / 1000);
+        check(static_cast<double>(random() >> 11));
+    }
+}
+
 TEST(randomDoublesRoundTrip) {
     std::mt19937_64 random(17);
     for (int i = 0; i < 20000; ++i) {

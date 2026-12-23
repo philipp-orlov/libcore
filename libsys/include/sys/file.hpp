@@ -121,7 +121,12 @@ void replaceFile(const std::filesystem::path& source, const std::filesystem::pat
 
 std::uint64_t fileSize(FileHandle);
 void resizeFile(FileHandle, std::uint64_t bytes);
-void syncFile(FileHandle, bool metadata);
+/// How far a flush goes on macOS, where fsync leaves the data in the drive's own cache. Media: that cache is emptied
+/// (F_FULLFSYNC), so the data survives a power loss. Order: a barrier (F_BARRIERFSYNC): what was written before it
+/// reaches the media before what is written after it, but a power loss can lose the newest writes. Other systems have
+/// one kind of flush and do Media for both.
+enum class Flush { Media, Order };
+void syncFile(FileHandle, bool metadata, Flush = Flush::Media);
 
 /// Makes the disk blocks for [offset, offset+length) exist now, so a full
 /// disk is reported here as ErrorCode::IoError instead of surfacing later as a
@@ -167,10 +172,10 @@ void unmap(Mapping&) noexcept;
 /// callers rely on to order one flush before the next, not just a request to
 /// hurry the writeback along. See docs/design.md, "Durability and the memory
 /// map".
-void flushRange(FileHandle, const Mapping&, std::size_t offset, std::size_t length);
+void flushRange(FileHandle, const Mapping&, std::size_t offset, std::size_t length, Flush = Flush::Media);
 void flushData(FileHandle, const Mapping&,
                const std::vector<std::pair<std::uint64_t, std::uint64_t>>& pageRuns,
-               std::size_t pageSize);
+               std::size_t pageSize, Flush = Flush::Media);
 
 /// Paging hints for a read-only mapping. Purely advisory: nothing here changes
 /// what a read returns, only how eagerly the OS pulls pages in, so a platform

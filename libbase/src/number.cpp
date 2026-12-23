@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,24 +51,19 @@ ShortestDigits fromScientific(const char* p, const char* end) noexcept {
 }
 
 #if BASE_FP_CHARCONV
-template <class T>
-ShortestDigits digitsOf(T value) noexcept {
+ShortestDigits digitsOf(float value) noexcept {
     char buffer[kMaxShortest];
     const auto r = std::to_chars(buffer, buffer + sizeof buffer, value, std::chars_format::scientific);
     return fromScientific(buffer, r.ptr);
 }
 #else
-inline double readBack(const char* text, double) noexcept { return std::strtod(text, nullptr); }
-inline float readBack(const char* text, float) noexcept { return std::strtof(text, nullptr); }
-
-template <class T>
-ShortestDigits digitsOf(T value) noexcept {
+ShortestDigits digitsOf(float value) noexcept {
     ClassicLocale classic;
     char buffer[kMaxShortest + 8];
     int length = 0;
     for (int precision = 0; precision < 17; ++precision) {
         length = std::snprintf(buffer, sizeof buffer, "%.*e", precision, static_cast<double>(value));
-        if (readBack(buffer, value) == value)
+        if (std::strtof(buffer, nullptr) == value)
             break;
     }
     return fromScientific(buffer, buffer + length);
@@ -118,9 +114,88 @@ std::size_t tokenLength(std::string_view text) noexcept {
     return i;
 }
 
+struct Pow10 {
+    std::uint64_t high, low;
+};
+constexpr int kLeastPow10 = -292;
+constexpr Pow10 kPow10[] = {
+#include "pow10_128.inc"
+};
+__extension__ typedef unsigned __int128 U128;
+
+/// The upper 64 bits of g * c / 2^64, with the last bit set when anything below them is not zero.
+inline std::uint64_t roundToOdd(const Pow10& g, std::uint64_t c) noexcept {
+    const U128 low = static_cast<U128>(g.low) * c;
+    const U128 y = static_cast<U128>(g.high) * c + (low >> 64);
+    return static_cast<std::uint64_t>(y >> 64) | (static_cast<std::uint64_t>(y) > 1);
+}
+inline int floorLog10Pow2(int e) noexcept { return (e * 1262611) >> 22; }
+inline int floorLog2Pow10(int e) noexcept { return (e * 1741647) >> 19; }
+
+struct Decimal {
+    std::uint64_t digits;
+    int exponent;
+};
+
+/// Raffaello Giulietti, "The Schubfach way to render doubles": of the shortest decimals that read back as `value`, the
+/// one next to it. (It may end in zeros.)
+Decimal shortestDecimal(double value) noexcept {
+    std::uint64_t bits;
+    std::memcpy(&bits, &value, sizeof bits);
+    const std::uint64_t fraction = bits & ((std::uint64_t{1} << 52) - 1);
+    const int biased = static_cast<int>((bits >> 52) & 0x7FF);
+    std::uint64_t c = fraction;
+    int q = 1 - 1075;
+    if (biased != 0) {
+        c |= std::uint64_t{1} << 52;
+        q = biased - 1075;
+        if (q <= 0 && q > -53 && (c & ((std::uint64_t{1} << -q) - 1)) == 0)
+            return {c >> -q, 0};  // a whole number
+    }
+    const std::uint64_t odd = c & 1;
+    const bool closerBelow = fraction == 0 && biased > 1;  // a power of two: the double below it is at half the distance
+    const int k = closerBelow ? (q * 1262611 - 524031) >> 22 : floorLog10Pow2(q);
+    const int h = q + floorLog2Pow10(-k) + 1;
+    const Pow10& g = kPow10[-k - kLeastPow10];
+    // Four times the bounds of what reads as `value`, and four times `value`, in units of 10^k.
+    const std::uint64_t lower = roundToOdd(g, (4 * c - 2 + closerBelow) << h) + odd;
+    const std::uint64_t middle = roundToOdd(g, (4 * c) << h);
+    const std::uint64_t upper = roundToOdd(g, (4 * c + 2) << h) - odd;
+    const std::uint64_t s = middle / 4;
+    if (s >= 10) {
+        const std::uint64_t tens = s / 10;
+        const bool down = lower <= 40 * tens, up = 40 * tens + 40 <= upper;
+        if (down != up)
+            return {tens + up, k + 1};
+    }
+    const bool down = lower <= 4 * s, up = 4 * s + 4 <= upper;
+    if (down != up)
+        return {s + up, k};
+    const std::uint64_t half = 4 * s + 2;
+    return {s + (middle > half || (middle == half && (s & 1))), k};
+}
+
 }  // namespace
 
-ShortestDigits shortestDigits(double value) noexcept { return digitsOf(value); }
+ShortestDigits shortestDigits(double value) noexcept {
+    Decimal d = shortestDecimal(value);
+    while (d.digits % 10 == 0) {
+        d.digits /= 10;
+        ++d.exponent;
+    }
+    ShortestDigits out;
+    char buffer[20];
+    char* const end = buffer + sizeof buffer;
+    char* p = end;
+    do {
+        *--p = static_cast<char>('0' + d.digits % 10);
+        d.digits /= 10;
+    } while (d.digits);
+    out.count = static_cast<int>(end - p);
+    std::memcpy(out.digits, p, static_cast<std::size_t>(out.count));
+    out.pointPosition = out.count + d.exponent;
+    return out;
+}
 ShortestDigits shortestDigits(float value) noexcept { return digitsOf(value); }
 
 std::size_t formatShortest(double value, char* out) noexcept {
@@ -131,12 +206,7 @@ std::size_t formatShortest(double value, char* out) noexcept {
     // 4.9406564584124654e-324).
     ClassicLocale classic;
     char buffer[kMaxShortest + 8];
-    int length = 0;
-    for (int digits = 1; digits <= 17; ++digits) {
-        length = std::snprintf(buffer, sizeof buffer, "%.*g", digits, value);
-        if (std::strtod(buffer, nullptr) == value)
-            break;
-    }
+    const int length = std::snprintf(buffer, sizeof buffer, "%.*g", value == 0 ? 1 : shortestDigits(std::fabs(value)).count, value);
     std::memcpy(out, buffer, static_cast<std::size_t>(length));
     return static_cast<std::size_t>(length);
 #endif

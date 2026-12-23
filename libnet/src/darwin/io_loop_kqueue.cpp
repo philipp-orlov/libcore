@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -279,28 +280,44 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
     std::vector<struct kevent> events(1024);
 
     bool hadWork = false;  // the round before ran an event or a task
+    // Spins in vain, each counted twice, less the others: the more there are, the more of the next spins are left out, up
+    // to 63. A loop whose tasks often come further apart than the spin so spends next to nothing on it.
+    unsigned misses = 0, skipSpins = 0;
+    // A round that has tasks already asks the kernel for events only when it did not for this long: the call costs more
+    // than most tasks, and a loop that trades messages with other threads has a task nearly every round.
+    constexpr auto kPollEvery = std::chrono::microseconds(50);
+    auto lastPoll = std::chrono::steady_clock::time_point{};
     while ((!impl_->tasks.closed() || impl_->tasks.hasPending()) && (!keepGoing || keepGoing())) {
         const unsigned spinUs = impl_->spinUs.load(std::memory_order_relaxed);
-        if (spinUs && hadWork && impl_->deferred.empty() && !impl_->tasks.hasPending()) {
+        if (spinUs && hadWork && impl_->deferred.empty() && !impl_->tasks.hasPending() && (!skipSpins || !skipSpins--)) {
             // (`sleeping` is down: a poster queues and writes nothing.)
             const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spinUs);
             while (!impl_->tasks.hasPending() && std::chrono::steady_clock::now() < until)
                 base::cpuRelax();
+            misses = impl_->tasks.hasPending() ? misses - (misses > 0) : std::min(misses + 2, 6u);
+            skipSpins = (1u << misses) - 1;
         }
-        impl_->sleeping.store(true);
-        // Consulted after `sleeping` is raised -- see Impl::wakeUp.
-        const int timeoutMs =
-            !impl_->deferred.empty() || impl_->tasks.hasPending() || impl_->tasks.closed()
-                ? 0
-                : impl_->computeTimeoutMilliseconds();
-        timespec wait{};
-        wait.tv_sec = timeoutMs / 1000;
-        wait.tv_nsec = long(timeoutMs % 1000) * 1000000;
-        int n = ::kevent(impl_->kq, nullptr, 0, events.data(), static_cast<int>(events.size()), timeoutMs < 0 ? nullptr : &wait);
-        impl_->sleeping.store(false);
+        const auto ready = [&] { return !impl_->deferred.empty() || impl_->tasks.hasPending() || impl_->tasks.closed(); };
+        int n = 0;
+        const bool polled = !ready() || impl_->roundStart >= lastPoll + kPollEvery;
+        if (polled) {
+            int timeoutMs = 0;
+            if (!ready()) {
+                impl_->sleeping.store(true);
+                // Consulted after `sleeping` is raised -- see Impl::wakeUp.
+                timeoutMs = ready() ? 0 : impl_->computeTimeoutMilliseconds();
+            }
+            timespec wait{};
+            wait.tv_sec = timeoutMs / 1000;
+            wait.tv_nsec = long(timeoutMs % 1000) * 1000000;
+            n = ::kevent(impl_->kq, nullptr, 0, events.data(), static_cast<int>(events.size()), timeoutMs < 0 ? nullptr : &wait);
+            impl_->sleeping.store(false);
+        }
         hadWork = n > 0 || impl_->tasks.hasPending();
         ++impl_->iteration;
         impl_->roundStart = std::chrono::steady_clock::now();
+        if (polled)
+            lastPoll = impl_->roundStart;
         if (n < 0) {
             if (errno == EINTR)
                 continue;

@@ -13,11 +13,17 @@
 #endif
 #ifdef ZIP_WITH_LIBDEFLATE
 #include <libdeflate.h>
+
+#include "deflate.hpp"
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <new>
+#include <system_error>
+#include <thread>
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -63,20 +69,25 @@ namespace {
 /// Zstd and Brotli keep their own totals; zlib's are in z_stream.
 bool ownTotals(Format f) { return f == Format::Zstd || f == Format::Brotli; }
 
-/// Room in `out` for `total` bytes. A large buffer that a decoder then fills as a whole asks for huge pages before its
+/// Makes `out` `total` bytes long, the new ones with any value where the library can do that. A large buffer that a decoder then fills as a whole asks for huge pages before its
 /// first write: one page fault for each 2 MiB, not for each 4 KiB (33 MiB: 9 ms less). The pages are the buffer's own
 /// mapping (the allocator gives a block this large one), and go back with it.
-void reserveLarge(std::string& out, std::size_t total)
+void resizeToFill(std::string& out, std::size_t total)
 {
-    if (total < (std::size_t(2) << 20) || out.capacity() >= total)
-        return;
-    out.reserve(total);
+    if (total >= (std::size_t(2) << 20) && out.capacity() < total) {
+        out.reserve(total);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    const auto page = std::uintptr_t(::sysconf(_SC_PAGESIZE));
-    const auto begin = (reinterpret_cast<std::uintptr_t>(out.data()) + page - 1) & ~(page - 1);
-    const auto end = (reinterpret_cast<std::uintptr_t>(out.data()) + out.capacity()) & ~(page - 1);
-    if (end > begin)
-        (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
+        const auto page = std::uintptr_t(::sysconf(_SC_PAGESIZE));
+        const auto begin = (reinterpret_cast<std::uintptr_t>(out.data()) + page - 1) & ~(page - 1);
+        const auto end = (reinterpret_cast<std::uintptr_t>(out.data()) + out.capacity()) & ~(page - 1);
+        if (end > begin)
+            (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
+#endif
+    }
+#if defined(__cpp_lib_string_resize_and_overwrite)
+    out.resize_and_overwrite(total, [](char*, std::size_t n) { return n; });
+#else
+    out.resize(total);
 #endif
 }
 
@@ -273,9 +284,27 @@ Status zstdWrite(Stream::Impl& i, const void* data, std::size_t size, Flush flus
 {
     char chunk[64 * 1024];
     ZSTD_inBuffer in{data, size, 0};
+    const bool whole = i.zstdIn == 0 && flush == Flush::Finish;
     i.zstdIn += size;
     if (i.deflating) {
         auto* c = static_cast<ZSTD_CCtx*>(i.zstd);
+        if (whole && size > sizeof chunk) {
+            // All of the input at once, and room for whatever it becomes: zstd then reads and writes with no copies.
+            const std::size_t room = ZSTD_compressBound(size);
+            const std::unique_ptr<char[]> buf(new char[room]);  // (only the pages the output reaches are touched)
+            ZSTD_outBuffer o{buf.get(), room, 0};
+            const std::size_t left = ZSTD_compressStream2(c, &o, &in, ZSTD_e_end);
+            if (ZSTD_isError(left)) {
+                message = ZSTD_getErrorName(left);
+                return Status::Error;
+            }
+            out.append(buf.get(), o.pos);
+            i.zstdOut += o.pos;
+            if (left == 0) {
+                i.ended = true;
+                return Status::End;
+            }
+        }
         const ZSTD_EndDirective mode = flush == Flush::Finish ? ZSTD_e_end : flush == Flush::None ? ZSTD_e_continue : ZSTD_e_flush;
         for (;;) {
             ZSTD_outBuffer o{chunk, sizeof chunk, 0};
@@ -476,6 +505,26 @@ Status Stream::write(const void* data, std::size_t size, Flush flush, std::strin
 #ifdef ZIP_WITH_LIBDEFLATE
 namespace {
 
+/// Data from this size on is looked at first, and compressed in parts.
+constexpr std::size_t kLargeData = 128 * 1024;
+constexpr std::size_t kLeastPart = 64 * 1024, kMostPart = 256 * 1024;
+
+/// The thread's compressor for `level`, or null. One is kept: to make one costs as much as to compress some hundred bytes.
+libdeflate_compressor* compressorOf(int level) noexcept
+{
+    struct Free
+    {
+        void operator()(libdeflate_compressor* c) const noexcept { libdeflate_free_compressor(c); }
+    };
+    thread_local std::unique_ptr<libdeflate_compressor, Free> kept;
+    thread_local int keptLevel = 0;
+    if (!kept || keptLevel != level) {
+        kept.reset(libdeflate_alloc_compressor(level));
+        keptLevel = level;
+    }
+    return kept.get();
+}
+
 /// Whether libdeflate can do this call as zlib would: a 32 KiB window, no dictionary, the default strategy.
 bool libdeflateFits(Format format, const Options& o)
 {
@@ -483,9 +532,136 @@ bool libdeflateFits(Format format, const Options& o)
         && o.dictionary.empty() && o.windowBits == 15 && o.strategy == 0 && o.level >= -1 && o.level <= 9;
 }
 
+/// A part of the output: a raw deflate stream, or the beginning of one.
+struct Piece
+{
+    std::unique_ptr<char[]> bytes;  ///< (not zero-filled, as below)
+    std::size_t size = 0;           ///< 0: it failed
+};
+
+/// Compresses `in`; unless it is the `last` part, another can follow it.
+Piece deflatePart(std::string_view in, int level, bool last) noexcept
+{
+    Piece p;
+    libdeflate_compressor* const c = compressorOf(level);
+    if (!c)
+        return p;
+    const std::size_t room = libdeflate_deflate_compress_bound(c, in.size());
+    p.bytes.reset(new (std::nothrow) char[room + detail::kJoinRoom]);
+    if (p.bytes)
+        p.size = libdeflate_deflate_compress(c, in.data(), in.size(), p.bytes.get(), room);
+    if (p.size && !last)
+        p.size = detail::deflateToJoin(reinterpret_cast<std::uint8_t*>(p.bytes.get()), p.size);
+    return p;
+}
+
+/// The wrapper of `format` around a raw deflate stream, the same as libdeflate's: what goes before it, and after it.
+void appendHead(Format format, int level, std::string& out)
+{
+    if (format == Format::Gzip)
+        out.append(std::string("\x1f\x8b\x08\0\0\0\0\0", 8)).append({level < 2 ? '\x04' : level < 8 ? '\0' : '\x02', '\xff'});
+    else if (format == Format::Zlib)
+        out.append({'\x78', level < 2 ? '\x01' : level < 6 ? '\x5e' : level < 8 ? '\x9c' : '\xda'});
+}
+void appendTail(Format format, std::uint32_t check, std::size_t size, std::string& out)
+{
+    const auto put = [&](std::uint32_t v, bool low) {
+        for (int i = 0; i < 4; ++i)
+            out += char(v >> 8 * (low ? i : 3 - i));
+    };
+    if (format == Format::Gzip) {
+        put(check, true);
+        put(std::uint32_t(size), true);
+    } else if (format == Format::Zlib) {
+        put(check, false);
+    }
+}
+
+/// Large data: what it begins with goes to `deflateFewMatches` when it has few matches; the rest goes to libdeflate, with
+/// `threads` in parts. False when neither applies, or on a failure: nothing is in `out` then.
+bool deflateLarge(Format format, std::string_view data, std::string& out, int level, unsigned threads)
+{
+    Piece first;
+    std::size_t read = 0;
+    if (level <= 6) {  // (Above it the size is what counts.)
+        first.bytes.reset(new char[detail::deflateBound(data.size())]);
+        const detail::Deflated d = detail::deflateFewMatches(
+            reinterpret_cast<const std::uint8_t*>(data.data()), data.size(), reinterpret_cast<std::uint8_t*>(first.bytes.get()));
+        read = d.read;
+        first.size = d.written;
+    }
+    if (!read && !threads)
+        return false;
+    // Even parts, four until they are large (each one makes the output a little larger). Their number depends on the size
+    // only: the output is the same on every machine.
+    const std::string_view rest = data.substr(read);
+    const std::size_t part = std::clamp((rest.size() + 3) / 4, kLeastPart, kMostPart);
+    const std::size_t parts = threads ? (rest.size() + part - 1) / part : !rest.empty();
+    std::vector<Piece> pieces(parts);
+    std::uint32_t check = 0;
+    std::atomic<std::size_t> next{0};
+    const auto work = [&]() noexcept {
+        for (std::size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) <= parts;) {
+            if (i < parts) {
+                const std::size_t from = rest.size() * i / parts, to = rest.size() * (i + 1) / parts;
+                pieces[i] = deflatePart(rest.substr(from, to - from), level, i + 1 == parts);
+            } else if (format == Format::Gzip) {
+                check = libdeflate_crc32(0, data.data(), data.size());
+            } else if (format == Format::Zlib) {
+                check = libdeflate_adler32(1, data.data(), data.size());
+            }
+        }
+    };
+    std::vector<std::thread> helpers;
+    helpers.reserve(threads);
+    try {
+        while (helpers.size() + 1 < std::min<std::size_t>(threads, parts))
+            helpers.emplace_back(work);
+    } catch (const std::system_error&) {
+        // No more threads: those there are do the work.
+    }
+    work();
+    for (std::thread& t : helpers)
+        t.join();
+    std::size_t total = first.size + 18;
+    for (const Piece& p : pieces) {
+        if (!p.size)
+            return false;
+        total += p.size;
+    }
+    out.reserve(out.size() + total);
+    appendHead(format, level, out);
+    if (read)
+        out.append(first.bytes.get(), first.size);
+    for (const Piece& p : pieces)
+        out.append(p.bytes.get(), p.size);
+    appendTail(format, check, data.size(), out);
+    return true;
+}
+
 Status fastDeflate(Format format, std::string_view data, std::string& out, const Options& o)
 {
-    libdeflate_compressor* c = libdeflate_alloc_compressor(o.level < 0 ? 6 : o.level);
+    const int level = o.level < 0 ? 6 : o.level;
+    if (level == 6 && data.size() <= detail::kChainsMost) {
+        const std::unique_ptr<char[]> raw(new char[detail::deflateBound(data.size())]);
+        const std::size_t n = detail::deflateChains(reinterpret_cast<const std::uint8_t*>(data.data()), data.size(),
+                                                    reinterpret_cast<std::uint8_t*>(raw.get()));
+        if (n) {
+            out.reserve(out.size() + n + 18);
+            appendHead(format, level, out);
+            out.append(raw.get(), n);
+            appendTail(format,
+                       format == Format::Gzip   ? libdeflate_crc32(0, data.data(), data.size())
+                       : format == Format::Zlib ? libdeflate_adler32(1, data.data(), data.size())
+                                                : 0,
+                       data.size(), out);
+            return Status::Ok;
+        }
+    }
+    // (Below that size the first look and the threads cost too much for what they may save.)
+    if (level >= 1 && data.size() >= kLargeData && deflateLarge(format, data, out, level, o.threads))
+        return Status::Ok;
+    libdeflate_compressor* const c = compressorOf(level);
     if (!c)
         return Status::Error;
     using Bound = std::size_t (*)(libdeflate_compressor*, std::size_t);
@@ -497,7 +673,6 @@ Status fastDeflate(Format format, std::string_view data, std::string& out, const
     // Not zero-filled: only the pages the output reaches are touched.
     std::unique_ptr<char[]> buf(new char[room]);
     const std::size_t n = compress(c, data.data(), data.size(), buf.get(), room);
-    libdeflate_free_compressor(c);
     if (n == 0)
         return Status::Error;
     out.append(buf.get(), n);
@@ -532,8 +707,7 @@ Status fastInflate(Format format, std::string_view data, std::string& out, const
         std::size_t used = 0, made = 0;
         libdeflate_result r;
         for (;;) {
-            reserveLarge(out, base + produced + room);
-            out.resize(base + produced + room);
+            resizeToFill(out, base + produced + room);
             char* dst = out.data() + base + produced;
             r = format == Format::Gzip ? libdeflate_gzip_decompress_ex(d, in + at, data.size() - at, dst, room, &used, &made)
                 : format == Format::Zlib ? libdeflate_zlib_decompress_ex(d, in + at, data.size() - at, dst, room, &used, &made)
@@ -612,8 +786,7 @@ Status inflate(Format format, std::string_view data, std::string& out, const Opt
                 return Status::TooLarge;
             }
             const std::size_t base = out.size();
-            reserveLarge(out, base + std::size_t(size));
-            out.resize(base + std::size_t(size));
+            resizeToFill(out, base + std::size_t(size));
             const std::size_t n = ZSTD_decompress(out.data() + base, std::size_t(size), data.data(), data.size());
             if (!ZSTD_isError(n) && n == size)
                 return Status::Ok;

@@ -57,11 +57,14 @@ extern "C" int __wrap_fsync(int fd) {
 // On macOS a sync goes to F_FULLFSYNC first: the program's own fcntl fails it for a directory the same way.
 #include <cstdarg>
 #include <fcntl.h>
+static int g_fullFlushes = 0, g_barriers = 0;
 extern "C" int fcntl(int fd, int cmd, ...) {
     va_list ap;
     va_start(ap, cmd);
     void* const arg = va_arg(ap, void*);  // every fcntl argument fits a pointer's slot; unused where there is none
     va_end(ap);
+    g_fullFlushes += cmd == F_FULLFSYNC;
+    g_barriers += cmd == F_BARRIERFSYNC;
     struct stat st;
     if (cmd == F_FULLFSYNC && g_failDirectorySync && ::fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
         errno = EIO;
@@ -90,6 +93,33 @@ TEST(readWriteResizeSyncRoundTrip) {
     }
     fs::remove(p);
 }
+
+#if defined(__APPLE__)
+TEST(aFlushGoesToTheMediaOrIsABarrier) {
+    const fs::path p = scratch("flush");
+    fs::remove(p);
+    {
+        sys::File f(sys::openFile(p, false, true, false));
+        const std::size_t page = sys::systemPageSize();
+        sys::resizeFile(f, page);
+        sys::Mapping m = sys::mapFile(f, page, true);
+        const auto counts = [&](auto&& flush) {
+            const int full = g_fullFlushes, barriers = g_barriers;
+            flush();
+            return std::make_pair(g_fullFlushes - full, g_barriers - barriers);
+        };
+        const std::pair<int, int> media{1, 0}, order{0, 1};
+        CHECK(counts([&] { sys::syncFile(f, false); }) == media);
+        CHECK(counts([&] { sys::flushData(f, m, {{0, 0}}, page); }) == media);
+        CHECK(counts([&] { sys::flushRange(f, m, 0, page); }) == media);
+        CHECK(counts([&] { sys::syncFile(f, false, sys::Flush::Order); }) == order);
+        CHECK(counts([&] { sys::flushData(f, m, {{0, 0}}, page, sys::Flush::Order); }) == order);
+        CHECK(counts([&] { sys::flushRange(f, m, 0, page, sys::Flush::Order); }) == order);
+        sys::unmap(m);
+    }
+    fs::remove(p);
+}
+#endif
 
 TEST(replaceFileOfAMissingSourceCarriesErrno) {
     const fs::path target = scratch("target");

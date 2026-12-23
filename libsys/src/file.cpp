@@ -179,7 +179,7 @@ void resizeFile(FileHandle h, std::uint64_t bytes)
         r->resized(h, bytes);
 }
 
-void syncFile(FileHandle h, bool)
+void syncFile(FileHandle h, bool, Flush)
 {
     observeIo(IoEvent::Sync);
     if (!::FlushFileBuffers(h))
@@ -338,7 +338,7 @@ void unmap(Mapping& m) noexcept
     m = Mapping{};
 }
 
-void flushRange(FileHandle h, const Mapping& m, std::size_t offset, std::size_t length)
+void flushRange(FileHandle h, const Mapping& m, std::size_t offset, std::size_t length, Flush)
 {
     observeIo(IoEvent::MetaBarrier, length);
     if (!length)
@@ -379,11 +379,12 @@ namespace {
 
 /// fsync, which on macOS hands the data to the drive but leaves it in the drive's write cache: there F_FULLFSYNC
 /// flushes that cache too, so the data survives a power loss. A file system that cannot do F_FULLFSYNC (some
-/// network ones) gets the plain fsync.
-int syncToDisk(int fd) noexcept
+/// network ones) gets the plain fsync. Flush::Order: a barrier in place of the full flush.
+int syncToDisk(int fd, Flush flush = Flush::Media) noexcept
 {
+    (void)flush;
 #if defined(__APPLE__)
-    if (::fcntl(fd, F_FULLFSYNC) == 0)
+    if (::fcntl(fd, flush == Flush::Order ? F_BARRIERFSYNC : F_FULLFSYNC) == 0)
         return 0;
     if (errno != ENOTSUP && errno != EINVAL && errno != ENOTTY)
         return -1;
@@ -493,15 +494,15 @@ void resizeFile(FileHandle fd, std::uint64_t bytes)
         r->resized(fd, bytes);
 }
 
-void syncFile(FileHandle fd, bool metadata)
+void syncFile(FileHandle fd, bool metadata, Flush flush)
 {
     observeIo(IoEvent::Sync);
     int rc;
     do
 #if defined(__APPLE__)
-        (void)metadata, rc = syncToDisk(fd);  // macOS has no fdatasync
+        (void)metadata, rc = syncToDisk(fd, flush);  // macOS has no fdatasync
 #else
-        rc = metadata ? ::fsync(fd) : ::fdatasync(fd);
+        (void)flush, rc = metadata ? ::fsync(fd) : ::fdatasync(fd);
 #endif
     while (rc != 0 && errno == EINTR);
     if (rc != 0)
@@ -776,7 +777,7 @@ void unmap(Mapping& m) noexcept
     m = Mapping{};
 }
 
-void flushRange(FileHandle fd, const Mapping& m, std::size_t offset, std::size_t length)
+void flushRange(FileHandle fd, const Mapping& m, std::size_t offset, std::size_t length, Flush flush)
 {
     observeIo(IoEvent::MetaBarrier, length);
     if (!length)
@@ -794,9 +795,20 @@ void flushRange(FileHandle fd, const Mapping& m, std::size_t offset, std::size_t
         // Some filesystems reject MS_SYNC on a range; fall back to a file sync.
         if (errno != EINVAL)
             fail(Fault::IoError, "msync");
-        syncFile(fd, false);
+        syncFile(fd, false, flush);
         return;
     }
+#if defined(__APPLE__)
+    // msync leaves the pages in the drive's cache there.
+    int rc;
+    do
+        rc = syncToDisk(fd, flush);
+    while (rc != 0 && errno == EINTR);
+    if (rc != 0)
+        fail(Fault::IoError, "fsync");
+#else
+    (void)flush;
+#endif
     if (WriteRecorder* r = writeRecorder.load(std::memory_order_relaxed))
         r->flushed(fd, begin, end - begin);
 }
@@ -840,7 +852,7 @@ bool cloneFile(FileHandle source, FileHandle destination)
 
 void flushData(FileHandle fd, const Mapping& mapping,
                const std::vector<std::pair<std::uint64_t, std::uint64_t>>& pageRuns,
-               std::size_t pageSize)
+               std::size_t pageSize, Flush flush)
 {
     observeIo(IoEvent::DataBarrier);
 #ifdef _WIN32
@@ -852,7 +864,7 @@ void flushData(FileHandle fd, const Mapping& mapping,
     (void)pageRuns;
     (void)pageSize;
 #endif
-    syncFile(fd, false);
+    syncFile(fd, false, flush);
 }
 
 std::string readWholeFile(const std::filesystem::path& path) {
