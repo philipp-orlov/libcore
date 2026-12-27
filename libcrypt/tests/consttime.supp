@@ -11,3 +11,15 @@
    Memcheck:Value8
    fun:*sampleMatrix*
 }
+# Opening a message: whether its tag is right decides if it is decrypted, and everybody learns that. These functions have
+# no other condition than this one and the sizes; what they call is checked.
+{
+   open_verdict
+   Memcheck:Cond
+   fun:*chachaPolyOpen*
+}
+{
+   box_open_verdict
+   Memcheck:Cond
+   fun:*boxOpen*
+}

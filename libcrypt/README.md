@@ -46,11 +46,11 @@ the cache.
 | Wycheproof vectors, and the ML-KEM vectors of the NIST ACVP server | `libcrypt/tools/fetch_wycheproof.sh <dir>`, then configure with `-DCRYPT_WYCHEPROOF_DIR=<dir>`; the test is `crypt_wycheproof` |
 | Constant time (the ctgrind method) | Install Valgrind (Linux). CMake then adds the test `crypt_consttime`. `tests/consttime.supp` has one suppression: the public matrix seed of ML-KEM. |
 | Timing (the dudect method) | `libcrypt/crypt_timing [measurements]`. A \|t\| above 10 is a leak |
-| Differential fuzzer against OpenSSL | Configure with `-DCMAKE_CXX_COMPILER=clang++ -DCRYPT_BUILD_FUZZ=ON`, then `libcrypt/fuzz_crypt_diff -max_total_time=3600` |
+| Differential fuzzer against OpenSSL, and libsodium when it is there | Configure with `-DCMAKE_CXX_COMPILER=clang++ -DCRYPT_BUILD_FUZZ=ON`, then `libcrypt/fuzz_crypt_diff -max_total_time=3600` |
 | Sanitizers | `-DCORE_SANITIZE=address,undefined` or `-DCORE_SANITIZE=thread` |
 | No `__int128` | `-DCMAKE_CXX_FLAGS=-DCRYPT_NO_INT128` builds the 128-bit product from 64-bit numbers, as a compiler without `__int128` does |
 
-## State of the tests (2026-12-12)
+## State of the tests (2026-12-27)
 
 | Platform | Result |
 |---|---|
@@ -58,6 +58,7 @@ the cache.
 | macOS x86-64 (Rosetta) | RFC vectors, Wycheproof: pass |
 | Linux arm64, GCC 13 | RFC vectors, Wycheproof, constant time, ASan and UBSan, TSan, timing: pass |
 | Linux arm64, clang 18 | RFC vectors, Wycheproof, constant time, timing, differential fuzzer: pass |
+| Linux x86-64, GCC 13 and clang 18 | RFC vectors, Wycheproof without vector code, with AVX2 and with AVX-512, constant time (up to AVX2: Valgrind has no AVX-512), timing at all three, differential fuzzer against OpenSSL and libsodium: pass |
 | Windows | Not run |
 
 The assembly of `x25519`, `geScalarMul`, `geEncode` and `scReduce` was read for Apple clang (arm64, x86-64) and

@@ -7,6 +7,8 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "crypt/random.hpp"
@@ -16,15 +18,30 @@
 
 namespace crypto::detail {
 
+namespace {
+WideLevel supported() noexcept
+{
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw"))
+        return WideLevel::Avx512;
+    return __builtin_cpu_supports("avx2") ? WideLevel::Avx2 : WideLevel::None;
+}
+std::atomic<int> levelInUse{-1};  // -1: not looked up yet
+}  // namespace
+
 WideLevel wideLevel() noexcept
 {
-    static const WideLevel level = [] {
-        __builtin_cpu_init();
-        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw"))
-            return WideLevel::Avx512;
-        return __builtin_cpu_supports("avx2") ? WideLevel::Avx2 : WideLevel::None;
-    }();
-    return level;
+    int level = levelInUse.load(std::memory_order_relaxed);
+    if (level < 0) {
+        level = int(supported());
+        levelInUse.store(level, std::memory_order_relaxed);
+    }
+    return WideLevel(level);
+}
+
+void limitWideLevel(WideLevel most) noexcept
+{
+    levelInUse.store(std::min(int(most), int(supported())), std::memory_order_relaxed);
 }
 
 // ---- ChaCha20: one word of the state per register, one block per lane ---------------------------------------------

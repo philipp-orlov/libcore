@@ -4,6 +4,7 @@
 // The differential fuzzer: libcrypt against OpenSSL. The first input byte selects the primitive; the other bytes are
 // keys and data. The two libraries must give the same bytes and the same verdict; a difference aborts.
 // OpenSSL is the oracle of this test only. The library does not link it.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,8 @@
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
 #include <openssl/obj_mac.h>
 #include <openssl/rsa.h>
 #include <openssl/sha.h>
@@ -25,11 +28,17 @@
 #include "crypt/bignum.hpp"
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
+#include "crypt/hkdf.hpp"
 #include "crypt/hmac.hpp"
+#include "crypt/nacl_box.hpp"
 #include "crypt/p256.hpp"
 #include "crypt/rsa.hpp"
 #include "crypt/x25519.hpp"
 #include "hash/digests.hpp"
+#include "../src/chacha_x86.hpp"
+#ifdef CRYPT_FUZZ_SODIUM
+#include <sodium.h>
+#endif
 
 namespace {
 
@@ -430,12 +439,115 @@ void rsa(Input in)
 
 }  // namespace
 
+void blake2s(Input in)
+{
+    const std::size_t digestBytes = in.byte() % 32 + 1, keyBytes = in.byte() % 33, piece = in.byte() % 200 + 1;
+    std::uint8_t key[32], ours[32], theirs[32];
+    in.take(key, 32);
+    const Bytes message = in.bytes(in.size);
+    hash::Blake2s h = keyBytes ? hash::Blake2s(key, keyBytes, digestBytes) : hash::Blake2s(digestBytes);
+    for (std::size_t at = 0; at < message.size(); at += piece)
+        h.update(message.data() + at, std::min(piece, message.size() - at));
+    h.finish(ours);
+    if (!keyBytes) {
+        if (digestBytes != 32)
+            return;
+        EVP_Digest(message.data(), message.size(), theirs, nullptr, EVP_blake2s256(), nullptr);
+    } else {
+        EVP_MAC* mac = EVP_MAC_fetch(nullptr, "BLAKE2SMAC", nullptr);
+        EVP_MAC_CTX* ctx = EVP_MAC_CTX_new(mac);
+        std::size_t size = digestBytes, length = 0;
+        const OSSL_PARAM parameters[] = {OSSL_PARAM_construct_size_t(OSSL_MAC_PARAM_SIZE, &size), OSSL_PARAM_construct_end()};
+        EVP_MAC_init(ctx, key, keyBytes, parameters);
+        EVP_MAC_update(ctx, message.data(), message.size());
+        EVP_MAC_final(ctx, theirs, &length, sizeof theirs);
+        EVP_MAC_CTX_free(ctx);
+        EVP_MAC_free(mac);
+    }
+    same(ours, theirs, digestBytes, "BLAKE2s");
+}
+
+/// The HKDF of WireGuard and Noise is over HMAC-BLAKE2s, which OpenSSL has as a digest of 32 bytes.
+template <class Digest>
+void hkdfWith(Input in, const EVP_MD* md)
+{
+    const Bytes salt = in.bytes(in.byte()), info = in.bytes(in.byte()), input = in.bytes(in.size);
+    std::uint8_t ours[4][32], theirs[128];
+    std::uint8_t* const outputs[] = {ours[0], ours[1], ours[2], ours[3]};
+    crypto::hkdf<Digest>(outputs, 4, salt.data(), salt.size(), input.data(), input.size(), info.data(), info.size());
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr);
+    std::size_t length = sizeof theirs;
+    static const std::uint8_t none = 0;
+    const auto at = [](const Bytes& b) { return b.empty() ? &none : b.data(); };
+    if (EVP_PKEY_derive_init(ctx) == 1 && EVP_PKEY_CTX_set_hkdf_md(ctx, md) == 1 &&
+        EVP_PKEY_CTX_set1_hkdf_salt(ctx, at(salt), int(salt.size())) == 1 && !input.empty() &&
+        EVP_PKEY_CTX_set1_hkdf_key(ctx, at(input), int(input.size())) == 1 &&
+        EVP_PKEY_CTX_add1_hkdf_info(ctx, at(info), int(info.size())) == 1 && EVP_PKEY_derive(ctx, theirs, &length) == 1)
+        for (int i = 0; i < 4; ++i)
+            same(ours[i], theirs + 32 * i, 32, "HKDF");
+    EVP_PKEY_CTX_free(ctx);
+}
+
+#ifdef CRYPT_FUZZ_SODIUM
+/// OpenSSL has neither of these: libsodium is the oracle.
+void xchacha(Input in)
+{
+    std::uint8_t key[32], nonce[24], ourTag[16];
+    in.take(key, 32);
+    in.take(nonce, 24);
+    const Bytes associated = in.bytes(in.byte());
+    const Bytes message = in.bytes(in.size);
+    Bytes ours(message.size() + 1), theirs(message.size() + 16);
+    crypto::xchachaPolySeal(ours.data(), ourTag, key, nonce, associated.data(), associated.size(), message.data(), message.size());
+    crypto_aead_xchacha20poly1305_ietf_encrypt(theirs.data(), nullptr, message.data(), message.size(), associated.data(),
+                                               associated.size(), nullptr, nonce, key);
+    same(ours.data(), theirs.data(), message.size(), "XChaCha20-Poly1305 ciphertext");
+    same(ourTag, theirs.data() + message.size(), 16, "XChaCha20-Poly1305 tag");
+    if (!crypto::xchachaPolyOpen(ours.data(), key, nonce, associated.data(), associated.size(), theirs.data(), message.size(), ourTag))
+        differ("XChaCha20-Poly1305 does not open");
+    same(ours.data(), message.data(), message.size(), "XChaCha20-Poly1305 plaintext");
+}
+
+void box(Input in)
+{
+    std::uint8_t mine[32], other[32], peer[32], nonce[24], ourKey[32], theirKey[32];
+    in.take(mine, 32);
+    in.take(other, 32);
+    in.take(nonce, 24);
+    const std::uint8_t flip = in.byte();
+    if (in.byte() & 1)
+        std::memcpy(peer, other, 32);  // any 32 bytes as a public key
+    else
+        crypto::x25519Public(peer, other);
+    const bool ok = crypto::boxSharedKey(ourKey, mine, peer);
+    if (ok != (crypto_box_beforenm(theirKey, peer, mine) == 0))
+        differ("box key verdict");
+    if (!ok)
+        return;
+    same(ourKey, theirKey, 32, "box key");
+    const Bytes message = in.bytes(in.size);
+    Bytes ours(message.size() + 16), theirs(message.size() + 16), back(message.size() + 1);
+    crypto::boxSeal(ours.data(), message.data(), message.size(), nonce, ourKey);
+    crypto_box_easy_afternm(theirs.data(), message.data(), message.size(), nonce, theirKey);
+    same(ours.data(), theirs.data(), ours.size(), "box");
+    if (flip)
+        theirs[flip % theirs.size()] ^= flip;
+    if (crypto::boxOpen(back.data(), theirs.data(), theirs.size(), nonce, ourKey) == (flip != 0))
+        differ("box verdict");
+    if (!flip)
+        same(back.data(), message.data(), message.size(), "box plaintext");
+}
+#endif
+
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size)
 {
     if (size == 0)
         return 0;
     const Input in{data + 1, size - 1};
-    switch (data[0] % 9) {
+#ifdef CRYPT_X86_WIDE
+    crypto::detail::limitWideLevel(crypto::detail::WideLevel((data[0] >> 4) % 3));
+#endif
+    switch (data[0] & 15) {
         case 0: x25519(in); break;
         case 1: ed25519(in); break;
         case 2: chachaPoly(in); break;
@@ -445,6 +557,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         case 6: bigNumbers(in); break;
         case 7: p256(in); break;
         case 8: rsa(in); break;
+        case 9: blake2s(in); break;
+        case 10: hkdfWith<hash::Blake2s>(in, EVP_blake2s256()); break;
+        case 11: hkdfWith<hash::Sha256>(in, EVP_sha256()); break;
+#ifdef CRYPT_FUZZ_SODIUM
+        case 12: xchacha(in); break;
+        case 13: box(in); break;
+#endif
+        default: chachaPoly(in); break;
     }
     return 0;
 }

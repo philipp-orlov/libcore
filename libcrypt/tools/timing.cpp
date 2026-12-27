@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// The timing test of X25519 and of Ed25519 signing, with the method of dudect (Reparaz, Balasch, Verbauwhede:
+// The timing test of X25519, of Ed25519 signing, and of what WireGuard does with its keys, with the method of dudect (Reparaz, Balasch, Verbauwhede:
 // "Dude, is my code constant time?"). It times each operation with a fixed secret and with random secrets, in a random
 // order, and compares the two sets of times with Welch's t-test. A |t| above 10 shows a time that depends on the
 // secret. A small |t| shows no leak on this processor; it does not prove that there is none.
@@ -16,9 +16,14 @@
 #include <cstring>
 #include <vector>
 
+#include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
+#include "crypt/hkdf.hpp"
+#include "crypt/nacl_box.hpp"
 #include "crypt/random.hpp"
 #include "crypt/x25519.hpp"
+#include "hash/digests.hpp"
+#include "../src/chacha_x86.hpp"
 
 namespace {
 
@@ -109,6 +114,32 @@ int main(int argc, char** argv)
                 key = random ? randomKey : fixedKey;
             },
             [&] { key.sign(signature, message, sizeof message); });
+    }
+    {
+        // A message of WireGuard with each of the vector codes; and the small keyed parts of its handshake.
+        std::uint8_t fixedKey[32] = {}, key[32], tag[16], nonce[24] = {};
+        std::vector<std::uint8_t> message(1420), out(1420 + 16);
+        crypto::randomBytes(message.data(), message.size());
+        const auto prepare = [&](bool random) {
+            std::uint8_t randomKey[32];
+            crypto::randomBytes(randomKey, sizeof randomKey);
+            std::memcpy(key, random ? randomKey : fixedKey, sizeof key);
+        };
+        const auto seal = [&] { crypto::chachaPolySeal(out.data(), tag, key, nonce, nullptr, 0, message.data(), message.size()); };
+#ifdef CRYPT_X86_WIDE
+        using crypto::detail::WideLevel;
+        for (const auto& [level, name] : {std::pair{WideLevel::None, "seal"}, {WideLevel::Avx2, "seal AVX2"}, {WideLevel::Avx512, "seal AVX-512"}}) {
+            crypto::detail::limitWideLevel(level);
+            ok &= measure(name, count, prepare, seal);
+        }
+#else
+        ok &= measure("seal", count, prepare, seal);
+#endif
+        ok &= measure("box", count, prepare, [&] { crypto::boxSeal(out.data(), message.data(), message.size(), nonce, key); });
+        ok &= measure("hkdf blake2s", count, prepare, [&] {
+            std::uint8_t* const outputs[] = {out.data(), out.data() + 32, out.data() + 64};
+            crypto::hkdf<hash::Blake2s>(outputs, 3, key, 32, message.data(), 32);
+        });
     }
     return ok ? 0 : 1;
 }

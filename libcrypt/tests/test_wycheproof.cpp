@@ -14,6 +14,7 @@
 #include "crypt/aes.hpp"
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
+#include "crypt/hkdf.hpp"
 #include "crypt/hmac.hpp"
 #include "crypt/mlkem.hpp"
 #include "crypt/p256.hpp"
@@ -23,6 +24,7 @@
 #include "crypt/x25519.hpp"
 #include "crypt_test.hpp"
 #include "hash/digests.hpp"
+#include "../src/chacha_x86.hpp"
 #include "json/json.hpp"
 
 using crypt_test::Bytes;
@@ -90,6 +92,27 @@ void runHmac(const std::string& directory, const char* file)
         mac.update(message.data(), message.size());
         mac.finish(out);
         return tag.size() == tagBytes && crypto::equalConstantTime(out, tag.data(), tagBytes);
+    });
+}
+
+template <class Seal, class Open>
+void runAead(const std::string& directory, const char* file, std::size_t nonceBytes, Seal seal, Open open)
+{
+    runFile(directory, file, [&](const Json&, const Json& test, bool& wrong) {
+        const Bytes key = field(test, "key"), nonce = field(test, "iv"), associated = field(test, "aad");
+        const Bytes message = field(test, "msg"), cipher = field(test, "ct"), tag = field(test, "tag");
+        if (key.size() != 32 || nonce.size() != nonceBytes || tag.size() != 16)
+            return false;
+        Bytes out(cipher.size() + 1);
+        if (!open(out.data(), key.data(), nonce.data(), associated.data(), associated.size(), cipher.data(), cipher.size(), tag.data()))
+            return false;
+        out.pop_back();
+        std::uint8_t sealedTag[16];
+        Bytes sealed(message.size() + 1);
+        seal(sealed.data(), sealedTag, key.data(), nonce.data(), associated.data(), associated.size(), message.data(), message.size());
+        sealed.pop_back();
+        wrong = out != message || sealed != cipher || Bytes(sealedTag, sealedTag + 16) != tag;
+        return true;
     });
 }
 
@@ -342,22 +365,29 @@ int main(int argc, char** argv)
         runRsa(directory, ("rsa_signature_" + std::string(bits) + "_sha256_test.json").c_str(), crypto::RsaDigest::Sha256);
         runRsa(directory, ("rsa_signature_" + std::string(bits) + "_sha512_test.json").c_str(), crypto::RsaDigest::Sha512);
     }
-    runFile(directory, "chacha20_poly1305_test.json", [](const Json&, const Json& test, bool& wrong) {
-        const Bytes key = field(test, "key"), nonce = field(test, "iv"), associated = field(test, "aad");
-        const Bytes message = field(test, "msg"), cipher = field(test, "ct"), tag = field(test, "tag");
-        if (key.size() != 32 || nonce.size() != 12 || tag.size() != 16)
+#ifdef CRYPT_X86_WIDE
+    using crypto::detail::WideLevel;
+    for (const WideLevel level : {WideLevel::None, WideLevel::Avx2, WideLevel::Avx512}) {
+        crypto::detail::limitWideLevel(level);
+        std::printf("[crypt_wycheproof] vector code: %s\n",
+                    crypto::detail::wideLevel() == WideLevel::None ? "none" : crypto::detail::wideLevel() == WideLevel::Avx2 ? "AVX2" : "AVX-512");
+        runAead(directory, "chacha20_poly1305_test.json", 12, crypto::chachaPolySeal, crypto::chachaPolyOpen);
+        runAead(directory, "xchacha20_poly1305_test.json", 24, crypto::xchachaPolySeal, crypto::xchachaPolyOpen);
+    }
+#else
+    runAead(directory, "chacha20_poly1305_test.json", 12, crypto::chachaPolySeal, crypto::chachaPolyOpen);
+    runAead(directory, "xchacha20_poly1305_test.json", 24, crypto::xchachaPolySeal, crypto::xchachaPolyOpen);
+#endif
+    runFile(directory, "hkdf_sha256_test.json", [](const Json&, const Json& test, bool& wrong) {
+        const Bytes input = field(test, "ikm"), salt = field(test, "salt"), info = field(test, "info"), expected = field(test, "okm");
+        if (test.find("size")->asInt() > 255 * 32)
             return false;
-        Bytes out(cipher.size() + 1);
-        if (!crypto::chachaPolyOpen(out.data(), key.data(), nonce.data(), associated.data(), associated.size(),
-                                   cipher.data(), cipher.size(), tag.data()))
-            return false;
-        out.pop_back();
-        std::uint8_t sealedTag[16];
-        Bytes sealed(message.size() + 1);
-        crypto::chachaPolySeal(sealed.data(), sealedTag, key.data(), nonce.data(), associated.data(), associated.size(),
-                              message.data(), message.size());
-        sealed.pop_back();
-        wrong = out != message || sealed != cipher || Bytes(sealedTag, sealedTag + 16) != tag;
+        std::vector<std::uint8_t> out((expected.size() + 31) / 32 * 32);
+        std::vector<std::uint8_t*> outputs;
+        for (std::size_t at = 0; at < out.size(); at += 32)
+            outputs.push_back(out.data() + at);
+        crypto::hkdf<hash::Sha256>(outputs.data(), outputs.size(), salt.data(), salt.size(), input.data(), input.size(), info.data(), info.size());
+        wrong = !std::equal(expected.begin(), expected.end(), out.begin());
         return true;
     });
 

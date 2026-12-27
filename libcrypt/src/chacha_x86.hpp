@@ -14,6 +14,8 @@ namespace crypto::detail {
 enum class WideLevel { None, Avx2, Avx512 };
 /// What the processor and the system can do; looked up once.
 WideLevel wideLevel() noexcept;
+/// For tests: nothing above `most` from now on, so that one machine checks all the code. Not while others encrypt.
+void limitWideLevel(WideLevel most) noexcept;
 
 inline constexpr std::size_t kStreamBlocks = 16;  ///< the most chachaStream makes in one call
 

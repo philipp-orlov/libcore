@@ -6,13 +6,16 @@
 //   valgrind --error-exitcode=1 crypt_test_consttime
 // A result becomes public (defined) before the test looks at it. Without Valgrind the program only runs the code.
 #include <cstdint>
+#include <vector>
 #include <cstring>
 
 #include <valgrind/memcheck.h>
 
 #include "crypt/chacha.hpp"
 #include "crypt/ed25519.hpp"
+#include "crypt/hkdf.hpp"
 #include "crypt/hmac.hpp"
+#include "crypt/nacl_box.hpp"
 #include "crypt/mlkem.hpp"
 #include "crypt/random.hpp"
 #include "crypt/x25519.hpp"
@@ -83,6 +86,37 @@ TEST(chachaPoly)
     makePublic(out);
     makePublic(tag);
     makePublic(length);
+}
+
+TEST(whatWireGuardAndDiscoDo)
+{
+    // Long enough for all of the vector code (AVX2: Valgrind has no AVX-512).
+    std::vector<std::uint8_t> data(3000), out(3000 + 16);
+    std::uint8_t key[32], shared[32], nonce[24] = {1, 2, 3}, tag[16], digest[32], a[32], b[32], c[32];
+    crypto::randomBytes(data.data(), data.size());
+    secret(key);
+    VALGRIND_MAKE_MEM_UNDEFINED(data.data(), data.size());
+    crypto::chachaPolySeal(out.data(), tag, key, nonce, nullptr, 0, data.data(), data.size());
+    makePublic(tag);
+    VALGRIND_MAKE_MEM_DEFINED(out.data(), out.size());
+    std::vector<std::uint8_t> back(data.size());
+    bool good = crypto::chachaPolyOpen(back.data(), key, nonce, nullptr, 0, out.data(), data.size(), tag);
+    makePublic(good);
+    CHECK(good);
+    crypto::xchachaPolySeal(out.data(), tag, key, nonce, nonce, sizeof nonce, data.data(), data.size());
+
+    secret(shared);
+    crypto::boxSeal(out.data(), data.data(), data.size(), nonce, shared);
+    VALGRIND_MAKE_MEM_DEFINED(out.data(), out.size());
+    good = crypto::boxOpen(back.data(), out.data(), out.size(), nonce, shared);
+    makePublic(good);
+    CHECK(good);
+
+    hash::Blake2s mac(key, sizeof key, 16);
+    mac.update(data.data(), 148);
+    mac.finish(digest);
+    std::uint8_t* const outputs[] = {a, b, c};
+    crypto::hkdf<hash::Blake2s>(outputs, 3, key, sizeof key, shared, sizeof shared);
 }
 
 TEST(hmacAndCompare)

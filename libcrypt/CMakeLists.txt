@@ -15,9 +15,15 @@ option(CRYPT_BUILD_FUZZ "Build the fuzz targets of libcrypt (Clang and OpenSSL)"
 if(CRYPT_BUILD_FUZZ)
     find_package(OpenSSL REQUIRED)
     add_executable(fuzz_crypt_diff fuzz/fuzz_crypt_diff.cpp)
-    target_link_libraries(fuzz_crypt_diff PRIVATE core::crypt OpenSSL::Crypto)
+    target_link_libraries(fuzz_crypt_diff PRIVATE core::crypt core::base OpenSSL::Crypto)
     target_compile_options(fuzz_crypt_diff PRIVATE -fsanitize=fuzzer,address,undefined)
     target_link_options(fuzz_crypt_diff PRIVATE -fsanitize=fuzzer,address,undefined)
+    # The oracle for what OpenSSL does not have.
+    find_library(CRYPT_SODIUM sodium)
+    if(CRYPT_SODIUM)
+        target_link_libraries(fuzz_crypt_diff PRIVATE ${CRYPT_SODIUM})
+        target_compile_definitions(fuzz_crypt_diff PRIVATE CRYPT_FUZZ_SODIUM=1)
+    endif()
     core_target_defaults(fuzz_crypt_diff)
 endif()
 
@@ -33,7 +39,7 @@ if(CORE_BUILD_TESTS)
     # The Wycheproof vectors are not in the repository: tools/fetch_wycheproof.sh downloads them.
     set(CRYPT_WYCHEPROOF_DIR "" CACHE PATH "Directory of the Wycheproof test vectors; empty: the test is not run")
     add_executable(crypt_test_wycheproof tests/test_wycheproof.cpp)
-    target_link_libraries(crypt_test_wycheproof PRIVATE core::crypt core::json)
+    target_link_libraries(crypt_test_wycheproof PRIVATE core::crypt core::base core::json)
     core_target_defaults(crypt_test_wycheproof)
     # The constant-time test needs Valgrind: its header to mark the secrets, and the program to run the test.
     find_program(CRYPT_VALGRIND valgrind)
@@ -50,7 +56,7 @@ if(CORE_BUILD_TESTS)
 
     # The timing test (the dudect method). It is not a ctest test: its result depends on what else the computer does.
     add_executable(crypt_timing tools/timing.cpp)
-    target_link_libraries(crypt_timing PRIVATE core::crypt)
+    target_link_libraries(crypt_timing PRIVATE core::crypt core::base)
     core_target_defaults(crypt_timing)
 
     if(CRYPT_WYCHEPROOF_DIR)
