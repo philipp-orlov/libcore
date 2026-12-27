@@ -82,4 +82,7 @@ struct ListenAddress
 };
 bool resolveListenAddress(const std::string& host, uint16_t port, ListenAddress& out);
 
+// An IPv4 peer of a dual-stack socket comes as ::ffff:a.b.c.d: makes it the IPv4 address it is. Others stay as they are.
+void unmapV4(sockaddr_storage& address, socklen_t& length);
+
 }  // namespace sys

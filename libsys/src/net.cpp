@@ -218,4 +218,21 @@ bool wouldBlock(int err)
 
 #endif
 
+void unmapV4(sockaddr_storage& address, socklen_t& length)
+{
+    if (address.ss_family != AF_INET6)
+        return;
+    sockaddr_in6 v6;
+    std::memcpy(&v6, &address, sizeof v6);
+    if (!IN6_IS_ADDR_V4MAPPED(&v6.sin6_addr))
+        return;
+    sockaddr_in v4{};
+    v4.sin_family = AF_INET;
+    v4.sin_port = v6.sin6_port;
+    std::memcpy(&v4.sin_addr, reinterpret_cast<const unsigned char*>(&v6.sin6_addr) + 12, 4);
+    std::memset(&address, 0, sizeof address);
+    std::memcpy(&address, &v4, sizeof v4);
+    length = sizeof v4;
+}
+
 }  // namespace sys

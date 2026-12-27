@@ -787,6 +787,7 @@ const std::string& TcpConnection::peerAddress() const
     if (fd_ == kInvalidSocket ||
         getpeername(fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0)
         return peerAddress_;
+    sys::unmapV4(addr, len);
 
     char host[NI_MAXHOST] = {0};
     char port[NI_MAXSERV] = {0};

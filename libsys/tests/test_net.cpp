@@ -46,4 +46,26 @@ TEST(socketOptions) {
     CHECK(!sys::setNonBlocking(-1));
 }
 
+TEST(aMappedAddressBecomesV4)
+{
+    sockaddr_storage a{};
+    auto* v6 = reinterpret_cast<sockaddr_in6*>(&a);
+    v6->sin6_family = AF_INET6;
+    v6->sin6_port = htons(80);
+    CHECK_EQ(inet_pton(AF_INET6, "::ffff:192.0.2.7", &v6->sin6_addr), 1);
+    socklen_t length = sizeof(sockaddr_in6);
+    sys::unmapV4(a, length);
+    const auto* v4 = reinterpret_cast<const sockaddr_in*>(&a);
+    CHECK_EQ(int(a.ss_family), AF_INET);
+    CHECK_EQ(length, socklen_t(sizeof(sockaddr_in)));
+    CHECK_EQ(ntohs(v4->sin_port), 80);
+    CHECK_EQ(ntohl(v4->sin_addr.s_addr), 0xc0000207u);
+    a = {};
+    v6->sin6_family = AF_INET6;
+    v6->sin6_addr = in6addr_loopback;
+    length = sizeof(sockaddr_in6);
+    sys::unmapV4(a, length);
+    CHECK_EQ(int(a.ss_family), AF_INET6);
+}
+
 int main() { return tst::runAll("net"); }
