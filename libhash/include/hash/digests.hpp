@@ -102,12 +102,14 @@ private:
     std::uint8_t buffer_[128];
 };
 
-/// BLAKE2s with a digest of 1 to 32 bytes, no key.
+/// BLAKE2s with a digest of 1 to 32 bytes, with no key or with a key of 1 to 32 bytes (the MAC of RFC 7693 §2.9). An
+/// object made with a key holds it until finish(): the owner clears the object when the key is a secret.
 class Blake2s
 {
 public:
     static constexpr std::size_t kBlockBytes = 64;
     explicit Blake2s(std::size_t digestBytes = 32) noexcept;
+    Blake2s(const void* key, std::size_t keyBytes, std::size_t digestBytes) noexcept;
     std::size_t digestBytes() const noexcept { return digest_; }
     void update(const void* data, std::size_t size) noexcept;
     void finish(std::uint8_t* out) noexcept;

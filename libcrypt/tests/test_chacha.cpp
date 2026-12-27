@@ -137,6 +137,89 @@ TEST(aeadRfc8439)
     CHECK(untouched == Bytes(kSunscreen.size(), 0xee));
 }
 
+TEST(aeadEverySize)
+{
+    // The wide code against the block at a time code: ChaCha20 fed 7 bytes at a time never takes a wide path, and
+    // Poly1305 fed 48 bytes at a time neither.
+    const Bytes key = counting(32, 0x21), nonce = counting(12, 0x90), associated = counting(13, 1);
+    for (std::size_t size = 0; size < 2600; size = size < 700 ? size + 1 : size + 37) {
+        Bytes plain = counting(size, 3), cipher(size + 1, 0xaa), expected(size), back(size);
+        for (std::size_t i = 0; i < size; ++i)
+            plain[i] = std::uint8_t(plain[i] * 7 + (i >> 8));
+        std::uint8_t tag[16], expectedTag[16], polyKey[64] = {};
+        crypto::chachaPolySeal(cipher.data(), tag, key.data(), nonce.data(), associated.data(), associated.size(),
+                              plain.data(), size);
+        CHECK_EQ(int(cipher[size]), 0xaa);
+        crypto::ChaCha20 first(key.data(), nonce.data(), 0), body(key.data(), nonce.data(), 1);
+        first.crypt(polyKey, polyKey, 64);
+        for (std::size_t at = 0; at < size; at += 7)
+            body.crypt(expected.data() + at, plain.data() + at, std::min<std::size_t>(7, size - at));
+        CHECK(std::equal(expected.begin(), expected.end(), cipher.begin()));
+        Bytes maced = associated;
+        maced.resize(16);
+        maced.insert(maced.end(), expected.begin(), expected.end());
+        maced.resize((maced.size() + 15) / 16 * 16);
+        for (std::uint64_t length : {std::uint64_t(associated.size()), std::uint64_t(size)})
+            for (int i = 0; i < 8; ++i)
+                maced.push_back(std::uint8_t(length >> (8 * i)));
+        crypto::Poly1305 mac(polyKey);
+        for (std::size_t at = 0; at < maced.size(); at += 48)
+            mac.update(maced.data() + at, std::min<std::size_t>(48, maced.size() - at));
+        mac.finish(expectedTag);
+        CHECK_EQ(hex(tag, 16), hex(expectedTag, 16));
+        CHECK(crypto::chachaPolyOpen(back.data(), key.data(), nonce.data(), associated.data(), associated.size(),
+                                    cipher.data(), size, tag));
+        CHECK(back == plain);
+    }
+}
+
+TEST(poly1305WideCarries)
+{
+    // All ones in r and in the message: the largest limbs the wide code can meet.
+    const Bytes key(32, 0xff);
+    for (std::size_t size : {std::size_t(192), std::size_t(512), std::size_t(4096), std::size_t(65536)}) {
+        const Bytes message(size, 0xff);
+        std::uint8_t wide[16], narrow[16];
+        crypto::Poly1305 a(key.data()), b(key.data());
+        a.update(message.data(), size);
+        a.finish(wide);
+        for (std::size_t at = 0; at < size; at += 16)
+            b.update(message.data() + at, 16);
+        b.finish(narrow);
+        CHECK_EQ(hex(wide, 16), hex(narrow, 16));
+    }
+}
+
+TEST(chachaCounterCarry)
+{
+    // The 64-bit counter passes 2^32 inside a wide group.
+    const Bytes key = counting(32, 5), nonce = counting(8, 9);
+    Bytes a(4096), b(4096);
+    crypto::ChaCha20 wide = crypto::ChaCha20::withNonce8(key.data(), nonce.data(), 0xfffffff5u);
+    crypto::ChaCha20 narrow = crypto::ChaCha20::withNonce8(key.data(), nonce.data(), 0xfffffff5u);
+    wide.crypt(a.data(), a.data(), a.size());
+    for (std::size_t at = 0; at < b.size(); at += 64)
+        narrow.crypt(b.data() + at, b.data() + at, 64);
+    CHECK(a == b);
+}
+
+TEST(xchachaDraft)
+{
+    // draft-irtf-cfrg-xchacha-03, appendix A.3.1.
+    const Bytes key = counting(32, 0x80), nonce = counting(24, 0x40);
+    const Bytes associated = unhex("50515253c0c1c2c3c4c5c6c7");
+    const auto* plain = reinterpret_cast<const std::uint8_t*>(kSunscreen.data());
+    Bytes cipher(kSunscreen.size()), back(kSunscreen.size());
+    std::uint8_t tag[16];
+    crypto::xchachaPolySeal(cipher.data(), tag, key.data(), nonce.data(), associated.data(), associated.size(), plain,
+                           cipher.size());
+    CHECK_EQ(hex(cipher.data(), 16), std::string("bd6d179d3e83d43b9576579493c0e939"));
+    CHECK_EQ(hex(tag, 16), std::string("c0875924c1c7987947deafd8780acf49"));
+    CHECK(crypto::xchachaPolyOpen(back.data(), key.data(), nonce.data(), associated.data(), associated.size(),
+                                 cipher.data(), cipher.size(), tag));
+    CHECK(std::memcmp(back.data(), plain, back.size()) == 0);
+}
+
 TEST(sshForm)
 {
     // Key 00..3f, sequence number 0x05060708, a body of 100 bytes (i * 7 + 3).

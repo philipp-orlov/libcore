@@ -61,6 +61,14 @@ bool chachaPolyOpen(std::uint8_t* out, const std::uint8_t* key, const std::uint8
                     std::size_t associatedSize, const std::uint8_t* in, std::size_t size,
                     const std::uint8_t* tag) noexcept;
 
+/// XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha): the same with a 24-byte nonce, long enough to be random.
+void xchachaPolySeal(std::uint8_t* out, std::uint8_t* tag, const std::uint8_t* key, const std::uint8_t* nonce24,
+                     const void* associated, std::size_t associatedSize, const std::uint8_t* in,
+                     std::size_t size) noexcept;
+bool xchachaPolyOpen(std::uint8_t* out, const std::uint8_t* key, const std::uint8_t* nonce24, const void* associated,
+                     std::size_t associatedSize, const std::uint8_t* in, std::size_t size,
+                     const std::uint8_t* tag) noexcept;
+
 /// chacha20-poly1305@openssh.com for one direction of a connection. A packet is its 4 length bytes and its body
 /// (padding length, payload, padding); `size` counts both, and not the 16 tag bytes after them. `sequence` is the
 /// packet sequence number of SSH.

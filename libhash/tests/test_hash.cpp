@@ -215,6 +215,29 @@ TEST(sha3)
           "66bceba7712206f5c050d49c88aba022fc14e29f");
 }
 
+TEST(blake2s_keyed)
+{
+    // The first vectors of blake2-kat.h: the key 00..1f, and the messages "" and 00.
+    std::uint8_t key[32], out[32];
+    for (int i = 0; i < 32; ++i)
+        key[i] = std::uint8_t(i);
+    auto hex = [&] {
+        std::string text;
+        for (std::uint8_t b : out) {
+            text += "0123456789abcdef"[b >> 4];
+            text += "0123456789abcdef"[b & 15];
+        }
+        return text;
+    };
+    hash::Blake2s empty(key, 32, 32);
+    empty.finish(out);
+    CHECK_EQ(hex(), std::string("48a8997da407876b3d79c0d92325ad3b89cbb754d86ab71aee047ad345fd2c49"));
+    hash::Blake2s one(key, 32, 32);
+    one.update(key, 1);
+    one.finish(out);
+    CHECK_EQ(hex(), std::string("40d15fee7c328830166ac3f918650f807e7e01e177258cdc0a39b11f598066f1"));
+}
+
 TEST(blake2_ripemd160)
 {
     CHECK(matches(hash::Blake2b(64), {"786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b9"

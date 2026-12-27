@@ -655,6 +655,17 @@ Blake2s::Blake2s(std::size_t digestBytes) noexcept : digest_(digestBytes)
     h_[0] ^= 0x01010000u ^ std::uint32_t(digest_);
 }
 
+Blake2s::Blake2s(const void* key, std::size_t keyBytes, std::size_t digestBytes) noexcept : Blake2s(digestBytes)
+{
+    h_[0] ^= std::uint32_t(keyBytes) << 8;
+    if (keyBytes) {
+        // The key is a first block of its own.
+        std::memset(buffer_, 0, sizeof buffer_);
+        std::memcpy(buffer_, key, keyBytes);
+        filled_ = sizeof buffer_;
+    }
+}
+
 void Blake2s::compress(const std::uint8_t* block, bool last) noexcept
 {
     std::uint32_t m[16], v[16];

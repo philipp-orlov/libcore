@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "crypt/random.hpp"
+#include "chacha_x86.hpp"
 #include "crypt_internal.hpp"
 
 namespace crypto {
@@ -161,6 +162,22 @@ ChaCha20::~ChaCha20()
 void ChaCha20::crypt(std::uint8_t* out, const std::uint8_t* in, std::size_t size) noexcept
 {
     while (size) {
+#ifdef CRYPT_X86_WIDE
+        if (left_ == 0 && size >= 128 && wideLevel() != WideLevel::None) {
+            // Whole blocks only: the rest of a last block stays in block_ for the next call.
+            alignas(64) u8 stream[64 * kStreamBlocks];
+            while (size >= 64) {
+                const std::size_t blocks = size / 64 < kStreamBlocks ? size / 64 : kStreamBlocks;
+                chachaStream(stream, state_, blocks);
+                xorBytes(out, in, stream, 64 * blocks);
+                out += 64 * blocks;
+                in += 64 * blocks;
+                size -= 64 * blocks;
+            }
+            secureClear(stream, sizeof stream);
+            continue;
+        }
+#endif
 #ifdef CRYPT_CHACHA_WIDE
         if (left_ == 0 && size >= kWideBytes) {
             const std::size_t groups = size / kWideBytes;
@@ -212,6 +229,13 @@ Poly1305::~Poly1305()
 
 void Poly1305::blocks(const std::uint8_t* data, std::size_t count, std::uint32_t highBit) noexcept
 {
+#ifdef CRYPT_X86_WIDE
+    if (highBit) {
+        const std::size_t done = polyBlocksWide(h_, r_, data, count);
+        data += 16 * done;
+        count -= done;
+    }
+#endif
     const u32 r0 = r_[0], r1 = r_[1], r2 = r_[2], r3 = r_[3], r4 = r_[4];
     const u32 s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5;
     u32 h0 = h_[0], h1 = h_[1], h2 = h_[2], h3 = h_[3], h4 = h_[4];
@@ -339,23 +363,111 @@ void Poly1305::finish(std::uint8_t* tag) noexcept
 namespace {
 
 /// The tag over the associated data and the ciphertext, each padded to 16 bytes, and their two lengths.
-void aeadTag(u8* tag, ChaCha20& stream, const void* associated, std::size_t associatedSize, const u8* cipher,
+void aeadTag(u8* tag, const u8* polyKey, const void* associated, std::size_t associatedSize, const u8* cipher,
              std::size_t size) noexcept
 {
-    u8 polyKey[64] = {};
-    stream.crypt(polyKey, polyKey, sizeof polyKey);  // block 0; the body starts at block 1
     static const u8 kZeros[16] = {};
     u8 lengths[16];
     storeLe64(lengths, associatedSize);
     storeLe64(lengths + 8, size);
     Poly1305 mac(polyKey);
-    mac.update(associated, associatedSize);
-    mac.update(kZeros, (16 - associatedSize % 16) % 16);
+    if (associatedSize) {
+        mac.update(associated, associatedSize);
+        mac.update(kZeros, (16 - associatedSize % 16) % 16);
+    }
     mac.update(cipher, size);
     mac.update(kZeros, (16 - size % 16) % 16);
     mac.update(lengths, sizeof lengths);
     mac.finish(tag);
-    secureClear(polyKey, sizeof polyKey);
+}
+
+/// The stream of one AEAD message: block 0 is the key of the tag, the body starts at block 1. With the wide code the
+/// first call to chachaStream makes both.
+class AeadStream
+{
+public:
+    AeadStream(const u8* key, const u8* nonce, std::size_t size) noexcept
+    {
+        setKey(state_, key);
+        state_[12] = 0;
+        for (int i = 0; i < 3; ++i)
+            state_[13 + i] = loadLe32(nonce + 4 * i);
+#ifdef CRYPT_X86_WIDE
+        if (wideLevel() != WideLevel::None) {
+            const std::size_t blocks = 1 + (size + 63) / 64;
+            made_ = 64 * (blocks < kStreamBlocks ? blocks : kStreamBlocks);
+            chachaStream(stream_, state_, made_ / 64);
+            return;
+        }
+#endif
+        (void)size;
+        chachaBlock(stream_, state_);
+        ++state_[12];
+    }
+    ~AeadStream()
+    {
+        secureClear(state_, sizeof state_);
+        secureClear(stream_, made_ ? made_ : 64);
+    }
+    const u8* polyKey() const noexcept { return stream_; }
+
+    void crypt(u8* out, const u8* in, std::size_t size) noexcept
+    {
+#ifdef CRYPT_X86_WIDE
+        if (made_) {
+            std::size_t at = 64;
+            while (size) {
+                const std::size_t n = size < made_ - at ? size : made_ - at;
+                xorBytes(out, in, stream_ + at, n);
+                out += n;
+                in += n;
+                size -= n;
+                if (size) {
+                    const std::size_t blocks = (size + 63) / 64;
+                    made_ = 64 * kStreamBlocks;
+                    chachaStream(stream_, state_, blocks < kStreamBlocks ? blocks : kStreamBlocks);
+                    at = 0;
+                }
+            }
+            return;
+        }
+#endif
+        u8 key[32], nonce[12];
+        for (int i = 0; i < 8; ++i)
+            storeLe32(key + 4 * i, state_[4 + i]);
+        for (int i = 0; i < 3; ++i)
+            storeLe32(nonce + 4 * i, state_[13 + i]);
+        ChaCha20 body(key, nonce, 1);
+        body.crypt(out, in, size);
+        secureClear(key, sizeof key);
+    }
+
+private:
+    u32 state_[16];
+#ifdef CRYPT_X86_WIDE
+    alignas(64) u8 stream_[64 * kStreamBlocks];
+#else
+    u8 stream_[64];
+#endif
+    std::size_t made_ = 0;  ///< bytes of stream_ that the wide code made; 0: the portable code runs
+};
+
+/// HChaCha20: a 32-byte key from a key and 16 bytes (the XChaCha draft, section 2.2).
+void hchacha20(u8* out, const u8* key, const u8* input16) noexcept
+{
+    u32 state[16];
+    setKey(state, key);
+    for (int i = 0; i < 4; ++i)
+        state[12 + i] = loadLe32(input16 + 4 * i);
+    u8 block[64];
+    chachaBlock(block, state);
+    // chachaBlock adds the input at the end, and HChaCha20 does not: take it off again.
+    for (int i = 0; i < 4; ++i) {
+        storeLe32(out + 4 * i, loadLe32(block + 4 * i) - state[i]);
+        storeLe32(out + 16 + 4 * i, loadLe32(block + 48 + 4 * i) - state[12 + i]);
+    }
+    secureClear(state, sizeof state);
+    secureClear(block, sizeof block);
 }
 
 }  // namespace
@@ -364,10 +476,14 @@ void chachaPolySeal(std::uint8_t* out, std::uint8_t* tag, const std::uint8_t* ke
                     const void* associated, std::size_t associatedSize, const std::uint8_t* in,
                     std::size_t size) noexcept
 {
-    ChaCha20 body(key, nonce, 1);
-    body.crypt(out, in, size);
-    ChaCha20 first(key, nonce, 0);
-    aeadTag(tag, first, associated, associatedSize, out, size);
+    u8 polyKey[32];
+    {
+        AeadStream stream(key, nonce, size);
+        std::memcpy(polyKey, stream.polyKey(), sizeof polyKey);
+        stream.crypt(out, in, size);
+    }
+    aeadTag(tag, polyKey, associated, associatedSize, out, size);
+    secureClear(polyKey, sizeof polyKey);
 }
 
 bool chachaPolyOpen(std::uint8_t* out, const std::uint8_t* key, const std::uint8_t* nonce, const void* associated,
@@ -375,13 +491,35 @@ bool chachaPolyOpen(std::uint8_t* out, const std::uint8_t* key, const std::uint8
                     const std::uint8_t* tag) noexcept
 {
     u8 expected[16];
-    ChaCha20 first(key, nonce, 0);
-    aeadTag(expected, first, associated, associatedSize, in, size);
+    AeadStream stream(key, nonce, size);
+    aeadTag(expected, stream.polyKey(), associated, associatedSize, in, size);
     if (!equalConstantTime(expected, tag, 16))
         return false;
-    ChaCha20 body(key, nonce, 1);
-    body.crypt(out, in, size);
+    stream.crypt(out, in, size);
     return true;
+}
+
+void xchachaPolySeal(std::uint8_t* out, std::uint8_t* tag, const std::uint8_t* key, const std::uint8_t* nonce24,
+                     const void* associated, std::size_t associatedSize, const std::uint8_t* in,
+                     std::size_t size) noexcept
+{
+    u8 subkey[32], nonce[12] = {};
+    hchacha20(subkey, key, nonce24);
+    std::memcpy(nonce + 4, nonce24 + 16, 8);
+    chachaPolySeal(out, tag, subkey, nonce, associated, associatedSize, in, size);
+    secureClear(subkey, sizeof subkey);
+}
+
+bool xchachaPolyOpen(std::uint8_t* out, const std::uint8_t* key, const std::uint8_t* nonce24, const void* associated,
+                     std::size_t associatedSize, const std::uint8_t* in, std::size_t size,
+                     const std::uint8_t* tag) noexcept
+{
+    u8 subkey[32], nonce[12] = {};
+    hchacha20(subkey, key, nonce24);
+    std::memcpy(nonce + 4, nonce24 + 16, 8);
+    const bool ok = chachaPolyOpen(out, subkey, nonce, associated, associatedSize, in, size, tag);
+    secureClear(subkey, sizeof subkey);
+    return ok;
 }
 
 // ---- chacha20-poly1305@openssh.com --------------------------------------------------------------------------------
