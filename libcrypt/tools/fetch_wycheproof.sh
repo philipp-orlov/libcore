@@ -12,11 +12,11 @@ ecdsa_secp384r1_sha384_test ecdsa_secp384r1_sha384_p1363_test ecdsa_secp521r1_sh
 mlkem_768_test mlkem_768_encaps_test mlkem_768_keygen_seed_test mlkem_768_semi_expanded_decaps_test"
 mkdir -p "$1"
 for name in $files; do
-  [ -s "$1/$name.json" ] || curl -fsSL -o "$1/$name.json" \
+  [ -s "$1/$name.json" ] || curl -fsSL --retry 6 --retry-all-errors --remove-on-error -o "$1/$name.json" \
     "https://raw.githubusercontent.com/C2SP/wycheproof/$commit/testvectors_v1/$name.json"
 done
 # The vectors of FIPS 203: usnistgov/ACVP-Server.
 acvp=https://raw.githubusercontent.com/usnistgov/ACVP-Server/master/gen-val/json-files
-[ -s "$1/acvp_mlkem_keygen.json" ] || curl -fsSL -o "$1/acvp_mlkem_keygen.json" "$acvp/ML-KEM-keyGen-FIPS203/internalProjection.json"
-[ -s "$1/acvp_mlkem_encapdecap.json" ] || curl -fsSL -o "$1/acvp_mlkem_encapdecap.json" \
+[ -s "$1/acvp_mlkem_keygen.json" ] || curl -fsSL --retry 6 --retry-all-errors --remove-on-error -o "$1/acvp_mlkem_keygen.json" "$acvp/ML-KEM-keyGen-FIPS203/internalProjection.json"
+[ -s "$1/acvp_mlkem_encapdecap.json" ] || curl -fsSL --retry 6 --retry-all-errors --remove-on-error -o "$1/acvp_mlkem_encapdecap.json" \
   "$acvp/ML-KEM-encapDecap-FIPS203/internalProjection.json"
