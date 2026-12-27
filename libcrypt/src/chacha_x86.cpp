@@ -286,9 +286,11 @@ CRYPT_AVX2 std::size_t blocks4(u32* h, const u32* r, const u8* data, std::size_t
         polyMul(power[i], r);
     }
     const __m256i mask = _mm256_set1_epi64x(kMask26), highBit = _mm256_set1_epi64x(1 << 24);
-    __m256i h0 = _mm256_set_epi64x(0, 0, 0, h[0]), h1 = _mm256_set_epi64x(0, 0, 0, h[1]),
-            h2 = _mm256_set_epi64x(0, 0, 0, h[2]), h3 = _mm256_set_epi64x(0, 0, 0, h[3]),
-            h4 = _mm256_set_epi64x(0, 0, 0, h[4]);
+    // Through memory: for the shorter forms GCC 9 takes an encoding of vmovq that valgrind does not know.
+    alignas(32) u64 start[5][kLanes] = {{h[0]}, {h[1]}, {h[2]}, {h[3]}, {h[4]}};
+#define CRYPT_START(i) _mm256_load_si256(reinterpret_cast<const __m256i*>(start[i]))
+    __m256i h0 = CRYPT_START(0), h1 = CRYPT_START(1), h2 = CRYPT_START(2), h3 = CRYPT_START(3), h4 = CRYPT_START(4);
+#undef CRYPT_START
     const u32* last = power[kLanes - 1];
     __m256i r0 = _mm256_set1_epi64x(last[0]), r1 = _mm256_set1_epi64x(last[1]), r2 = _mm256_set1_epi64x(last[2]),
             r3 = _mm256_set1_epi64x(last[3]), r4 = _mm256_set1_epi64x(last[4]);
