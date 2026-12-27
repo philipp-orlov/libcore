@@ -13,7 +13,9 @@ side-channel defects.
 | `crypt/random.hpp` | `randomBytes`, `secureClear`, `equalConstantTime` | system |
 | `crypt/x25519.hpp` | X25519 with the Montgomery ladder | RFC 7748 |
 | `crypt/ed25519.hpp` | Ed25519 key from a seed, sign, strict verify | RFC 8032 |
-| `crypt/chacha.hpp` | ChaCha20, Poly1305, the AEAD, `chacha20-poly1305@openssh.com` | RFC 8439, OpenSSH PROTOCOL.chacha20poly1305 |
+| `crypt/chacha.hpp` | ChaCha20, Poly1305, the AEAD (with AVX2 or AVX-512 where the processor has them), XChaCha20-Poly1305, `chacha20-poly1305@openssh.com` | RFC 8439, draft-irtf-cfrg-xchacha, OpenSSH PROTOCOL.chacha20poly1305 |
+| `crypt/hkdf.hpp` | HKDF over the hashes of libhash, and the chained form that Noise protocols use | RFC 5869 |
+| `crypt/nacl_box.hpp` | `crypto_box` of NaCl: X25519, XSalsa20, Poly1305 | NaCl |
 | `crypt/hmac.hpp` | HMAC over `hash::Sha1`, `hash::Sha256`, `hash::Sha512` | RFC 2104 |
 | `crypt/aes.hpp` | AES-128 and AES-256 in CTR, CBC (no padding) and GCM, with processor instructions only. `aesAvailable()` tells if the processor has them. | FIPS 197, SP 800-38A, SP 800-38D |
 | `crypt/bignum.hpp` | `BigModulus`: arithmetic modulo an odd number of up to 8192 bits, for public values only | — |
