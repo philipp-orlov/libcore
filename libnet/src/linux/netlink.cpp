@@ -116,11 +116,12 @@ void routeRequest(Request& r, std::uint16_t type, std::uint16_t flags, const IpP
     route.rtm_dst_len = to.length;
     route.rtm_table = table < 256 ? static_cast<unsigned char>(table) : static_cast<unsigned char>(RT_TABLE_UNSPEC);
     route.rtm_protocol = RTPROT_STATIC;
-    route.rtm_scope = to.address.is4() ? RT_SCOPE_LINK : RT_SCOPE_UNIVERSE;
-    route.rtm_type = RTN_UNICAST;
+    route.rtm_scope = to.address.is4() && index ? RT_SCOPE_LINK : RT_SCOPE_UNIVERSE;
+    route.rtm_type = index ? RTN_UNICAST : RTN_THROW;
     if (to.length)
         r.attribute(RTA_DST, to.masked().address.bytes, sizeOf(to.address));
-    r.attribute(RTA_OIF, std::uint32_t(index));
+    if (index)
+        r.attribute(RTA_OIF, std::uint32_t(index));
     r.attribute(RTA_TABLE, table);
 }
 

@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "net/io_loop.hpp"
 
@@ -46,11 +47,18 @@ public:
 
     void start(const sockaddr_storage& address, socklen_t length, std::chrono::milliseconds timeout, Done done);
     void cancel();
+#if !defined(_WIN32)
+    /// `hook` gets each socket before it connects, to set its options (SO_MARK, SO_BINDTODEVICE).
+    void onSocket(std::function<void(int fd)> hook) { onSocket_ = std::move(hook); }
+#endif
 
     struct State;
 
 private:
     IoLoop& loop_;
+#if !defined(_WIN32)
+    std::function<void(int)> onSocket_;
+#endif
     std::shared_ptr<State> state_;
 };
 

@@ -96,6 +96,8 @@ void TcpConnect::start(const sockaddr_storage& address, socklen_t length, std::c
     sys::setNonBlocking(s->fd);
     ::fcntl(s->fd, F_SETFD, FD_CLOEXEC);
 #endif
+    if (onSocket_)
+        onSocket_(s->fd);
     int one = 1;
     ::setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (::connect(s->fd, reinterpret_cast<const sockaddr*>(&address), length) == 0) {

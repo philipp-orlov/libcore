@@ -28,7 +28,8 @@ public:
     int linkUp(int interfaceIndex, int mtu);
     int addAddress(int interfaceIndex, const IpPrefix& address);
     int removeAddress(int interfaceIndex, const IpPrefix& address);
-    /// A route to `destination` through a device, in place of one that is there.
+    /// A route to `destination` through a device, in place of one that is there. Interface 0: the lookup leaves this table
+    /// for those destinations and goes on with the next rule (a "throw" route).
     int setRoute(const IpPrefix& destination, int interfaceIndex, std::uint32_t table = kMainTable);
     int removeRoute(const IpPrefix& destination, int interfaceIndex, std::uint32_t table = kMainTable);
 
