@@ -259,8 +259,9 @@ TEST(monitorSeesRoutesOfBothFamilies) {
                 std::printf("no route to %s (%s): skipped\n", text, std::strerror(error));
                 continue;
             }
-            loop.addTimer(std::chrono::milliseconds(100), [&] { loop.stop(); });
-            loop.run();
+            bool on = true;
+            loop.addTimer(std::chrono::milliseconds(100), [&] { on = false; });
+            loop.runWhile([&] { return on; });
             CHECK(changes >= 1);
         }
     });
@@ -281,8 +282,9 @@ TEST(monitorSeesRules) {
                 std::printf("no rule for IPv%d (%s): skipped\n", family, std::strerror(error));
                 continue;
             }
-            loop.addTimer(std::chrono::milliseconds(100), [&] { loop.stop(); });
-            loop.run();
+            bool on = true;
+            loop.addTimer(std::chrono::milliseconds(100), [&] { on = false; });
+            loop.runWhile([&] { return on; });
             CHECK(changes >= 1);
         }
     });
