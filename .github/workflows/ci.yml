@@ -59,6 +59,6 @@ jobs:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel
-      # Long enough to tell memory that grows from memory that settles.
-      - run: for s in 30 30 60 240; do CORE_SOAK_SECONDS=$s "$(find build -name bench_soak_memory -type f)" || true; done
       - run: ctest --test-dir build --output-on-failure -j2
+      # Long enough to tell memory that grows from memory that wavers.
+      - run: CORE_SOAK_SECONDS=240 "$(find build -name bench_soak_memory -type f)"
