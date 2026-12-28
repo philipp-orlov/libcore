@@ -292,7 +292,7 @@ void Tun::write(std::uint8_t* packet, std::size_t size) noexcept {
                  std::memcmp(s.first + ipHeader, segment, 4) == 0)
             mine = &s;
     }
-    const bool plain = headers <= size && headers > ipHeader && size > headers && (segment[13] & ~kPsh) == kAck &&
+    const bool plain = headers >= ipHeader + 20 && size > headers && (segment[13] & ~kPsh) == kAck &&
                        checksumFold(checksumAdd(segment, size - ipHeader,
                                                 checksumPseudoHeader(packet, kTcp, size - ipHeader))) == 0xffff;
     if (!plain) {

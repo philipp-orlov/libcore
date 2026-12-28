@@ -5,10 +5,12 @@
 
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -173,6 +175,95 @@ TEST(tunStreams) {
     CHECK_EQ(tun.stats().dropped, std::uint64_t(0));
     std::printf("tun: %llu packets in %llu reads, out in %llu writes\n", (unsigned long long)tun.stats().packetsIn,
                 (unsigned long long)tun.stats().callsIn, (unsigned long long)tun.stats().callsOut);
+}
+
+namespace {
+
+/// Runs `test` in a network of its own, with loopback up; not without root.
+template <class F> void inOwnNetwork(F test) {
+    std::thread([&] {
+        if (::unshare(CLONE_NEWNET) != 0) {
+            std::printf("no permission for a network namespace: skipped\n");
+            return;
+        }
+        Netlink netlink;
+        CHECK_EQ(netlink.linkUp(int(::if_nametoindex("lo")), 1300), 0);
+        test(netlink);
+    }).join();
+}
+
+} // namespace
+
+TEST(udpBatchOverASmallerPath) {
+    inOwnNetwork([](Netlink&) {
+        UdpBatchSocket a, b;
+        CHECK_EQ(a.open({}), 0);
+        CHECK_EQ(b.open({}), 0);
+        const std::string datagram(1360, 'x'); // more than the path takes: IP splits it
+        for (int round = 0; round < 5; ++round) {
+            for (int i = 0; i < 10; ++i)
+                CHECK(a.send(datagram.data(), datagram.size(), {IpAddress::v4(127, 0, 0, 1), b.localPort()}));
+            a.flush();
+        }
+        std::size_t got = 0;
+        while (b.receive([](void* n, std::uint8_t*, std::size_t size, const IpEndpoint&) { *static_cast<std::size_t*>(n) += size; }, &got)) {
+        }
+        CHECK_EQ(got, 50 * datagram.size());
+        CHECK_EQ(a.stats().dropped, std::uint64_t(0));
+    });
+}
+
+TEST(tunWithABrokenTcpHeader) {
+    inOwnNetwork([](Netlink&) {
+        Tun tun;
+        Tun::Options options;
+        options.name = "coretest%d";
+        if (tun.open(options)) {
+            std::printf("no TUN device: skipped\n");
+            return;
+        }
+        // Segments that follow each other, whose header says that it is shorter than a header is.
+        for (const int words : {0, 1, 4}) {
+            const std::uint32_t size = 60, payload = size - 20 - std::uint32_t(words) * 4;
+            std::vector<std::vector<std::uint8_t>> packets; // exact blocks, so that a sanitizer sees a read past them
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                std::vector<std::uint8_t> p(size);
+                p[0] = 0x45, p[3] = std::uint8_t(size), p[8] = 64, p[9] = 6;
+                p[12] = 10, p[15] = 1, p[16] = 10, p[19] = 2;
+                std::uint8_t* const tcp = p.data() + 20;
+                tcp[1] = 1, tcp[3] = 2, tcp[7] = std::uint8_t(i * payload), tcp[12] = std::uint8_t(words << 4), tcp[13] = 0x10;
+                const std::uint16_t sum = std::uint16_t(~checksumFold(checksumAdd(tcp, size - 20, checksumPseudoHeader(p.data(), 6, size - 20))));
+                std::memcpy(tcp + 16, &sum, 2);
+                packets.push_back(std::move(p));
+            }
+            const std::uint64_t before = tun.stats().callsOut;
+            for (auto& p : packets)
+                tun.write(p.data(), p.size());
+            tun.flush();
+            CHECK_EQ(tun.stats().callsOut - before, std::uint64_t(3)); // nothing is joined
+        }
+    });
+}
+
+TEST(monitorSeesRoutesOfBothFamilies) {
+    inOwnNetwork([](Netlink& netlink) {
+        IoLoop loop;
+        int changes = 0;
+        NetworkMonitor monitor(loop, [&] { ++changes; }, std::chrono::milliseconds(10));
+        const int lo = int(::if_nametoindex("lo"));
+        for (const char* text : {"198.18.9.0/24", "fd00:7e58::/64"}) {
+            IpPrefix to;
+            CHECK(IpPrefix::parse(text, to));
+            changes = 0;
+            if (const int error = netlink.setRoute(to, lo)) {
+                std::printf("no route to %s (%s): skipped\n", text, std::strerror(error));
+                continue;
+            }
+            loop.addTimer(std::chrono::milliseconds(100), [&] { loop.stop(); });
+            loop.run();
+            CHECK(changes >= 1);
+        }
+    });
 }
 
 TEST(policyRules) {

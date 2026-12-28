@@ -202,13 +202,19 @@ void UdpBatchSocket::flush() noexcept {
         if (errno == EINTR)
             continue;
         const Impl::Message& m = s.queue[done];
-        if (errno == EIO && m.segments > 1) {
-            // The device cannot segment (no checksum offload): send this one a datagram at a time, and stop asking.
-            s.segmentation = false;
-            for (std::size_t at = 0; at < m.size; at += m.segment)
+        if ((errno == EIO || errno == EMSGSIZE || errno == EINVAL) && m.segments > 1) {
+            // EIO: the device cannot segment (no checksum offload), so stop asking. The others: this path carries less than
+            // a datagram, which IP splits when it goes alone, but not when the kernel would segment. One at a time then.
+            if (errno == EIO)
+                s.segmentation = false;
+            for (std::size_t at = 0; at < m.size; at += m.segment) {
+                ++s.stats.callsOut;
                 if (::sendto(s.fd, s.sendMemory.get() + m.offset + at, std::min(m.segment, m.size - at), 0,
                              reinterpret_cast<sockaddr*>(&s.sendNames[done]), s.sendHeaders[done].msg_hdr.msg_namelen) > 0)
                     ++s.stats.datagramsOut;
+                else
+                    ++s.stats.dropped;
+            }
         } else {
             s.stats.dropped += m.segments;
         }
