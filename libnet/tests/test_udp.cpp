@@ -3,6 +3,7 @@
 
 // net::UdpSocket: datagrams both ways between two sockets on one loop, a connected socket, addresses, options.
 #include <cerrno>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -62,7 +63,12 @@ TEST(optionsAndErrors)
     CHECK_EQ(s.bind("not an address", 0), EINVAL);
     CHECK_EQ(s.sendTo("x", 1, "nor this", 9), EINVAL);
     net::UdpSocket six(loop, 6);
-    CHECK_EQ(six.bind("::1", 0), 0);
+    const int bound = six.bind("::1", 0);
+    if (six.fd() < 0 || bound == EADDRNOTAVAIL) {
+        std::puts("skipped: this machine has no IPv6");
+        return;
+    }
+    CHECK_EQ(bound, 0);
     std::string addr;
     std::uint16_t port = 0;
     CHECK(six.localAddress(addr, port));

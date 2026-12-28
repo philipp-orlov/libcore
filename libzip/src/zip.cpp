@@ -69,6 +69,7 @@ namespace {
 /// Zstd and Brotli keep their own totals; zlib's are in z_stream.
 bool ownTotals(Format f) { return f == Format::Zstd || f == Format::Brotli; }
 
+#if defined(ZIP_WITH_LIBDEFLATE) || defined(ZIP_WITH_ZSTD)
 /// Makes `out` `total` bytes long, the new ones with any value where the library can do that. A large buffer that a decoder then fills as a whole asks for huge pages before its
 /// first write: one page fault for each 2 MiB, not for each 4 KiB (33 MiB: 9 ms less). The pages are the buffer's own
 /// mapping (the allocator gives a block this large one), and go back with it.
@@ -90,6 +91,7 @@ void resizeToFill(std::string& out, std::size_t total)
     out.resize(total);
 #endif
 }
+#endif
 
 int bitsFor(Format format, int windowBits, bool deflating)
 {
