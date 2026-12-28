@@ -830,23 +830,37 @@ struct TcpListener::Impl : UringHandler, std::enable_shared_from_this<TcpListene
             ::close(spareFd);
     }
 
-    // Turns away what is queued now, and looks again in a moment. (The kernel takes the descriptor before it looks for a
-    // connection: an accept given to it now would fail at once even with nobody there.)
-    void shed() {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - lastFdWarning > std::chrono::seconds(1)) {
-            lastFdWarning = now;
-            NET_LOG_WARN("accept(): out of file descriptors, turning connections away");
-        }
-        pauseAccepting();
-        for (int i = 0; i < SOMAXCONN; ++i) {
+    // An accept failed for want of a descriptor. That may be a while ago, and some are free again: who is queued is accepted
+    // then. Otherwise they are turned away, and the loop looks again in a moment. (The kernel takes the descriptor before it
+    // looks for a connection: an accept given to it now would fail at once even with nobody there.)
+    void withoutDescriptors() {
+        for (int i = 0; i < SOMAXCONN && fd != kInvalidSocket; ++i) {
+            int client = ::accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (client >= 0) {
+                if (onAccept)
+                    onAccept(client);
+                else
+                    closeSocket(client);
+                continue;
+            }
+            if (errno == EINTR)
+                continue;
+            if (errno != EMFILE && errno != ENFILE)
+                return;
+
+            pauseAccepting();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastFdWarning > std::chrono::seconds(1)) {
+                lastFdWarning = now;
+                NET_LOG_WARN("accept(): out of file descriptors, turning connections away");
+            }
             if (spareFd < 0)
                 spareFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC); // a descriptor may have been freed since
             if (spareFd < 0)
                 return; // cannot turn anyone away
 
             ::close(spareFd);
-            const int client = ::accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            client = ::accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (client >= 0)
                 ::close(client);
             spareFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -857,6 +871,8 @@ struct TcpListener::Impl : UringHandler, std::enable_shared_from_this<TcpListene
 
     // Accepts nothing for a moment instead of failing time and again.
     void pauseAccepting() {
+        if (paused)
+            return;
         try {
             loop.addTimer(std::chrono::milliseconds(100), [self = weak_from_this()] {
                 const auto impl = self.lock();
@@ -895,7 +911,7 @@ struct TcpListener::Impl : UringHandler, std::enable_shared_from_this<TcpListene
             else
                 closeSocket(result);
         } else if (result == -EMFILE || result == -ENFILE) {
-            shed();
+            withoutDescriptors();
         } else if (result != -ECANCELED && result != -ECONNABORTED && result != -EINTR && !wouldBlock(-result)) {
             NET_LOG_WARN("accept() failed: %s", std::strerror(-result));
             pauseAccepting();

@@ -390,8 +390,36 @@ TEST(aListenerWithoutDescriptorsWaits) {
     CHECK_EQ(away, 5);
     CHECK_EQ(::connect(clients[5], reinterpret_cast<sockaddr*>(&to), sizeof to), 0);
     turnFor(300ms);
-    ::setrlimit(RLIMIT_NOFILE, &was);
     CHECK_EQ(accepted.size(), std::size_t(1));
+    // Descriptors become free at any moment of it, also between an accept that failed and the round that hears of it: who
+    // comes then is let in.
+    for (int rounds = 1; rounds <= 4; ++rounds) {
+        for (const auto s : accepted)
+            ::close(s);
+        accepted.clear();
+        for (const std::size_t i : {std::size_t(4), std::size_t(5)}) {
+            ::close(clients[i]);
+            clients[i] = ::socket(AF_INET, SOCK_STREAM, 0);
+        }
+        others.clear();
+        for (int fd; (fd = ::dup(clients[0])) >= 0;)
+            others.push_back(fd);
+        CHECK_EQ(::connect(clients[4], reinterpret_cast<sockaddr*>(&to), sizeof to), 0); // the accept fails for it
+        for (int i = 0; i < rounds; ++i) {
+            const auto before = loop.iteration();
+            const auto timer = loop.addTimer(150ms, [] {});
+            loop.runWhile([&] { return loop.iteration() == before; });
+            loop.cancelTimer(timer);
+        }
+        for (const int fd : others)
+            ::close(fd);
+        CHECK_EQ(::connect(clients[5], reinterpret_cast<sockaddr*>(&to), sizeof to), 0);
+        turnFor(300ms);
+        char c;
+        CHECK(!accepted.empty());
+        CHECK(::recv(clients[5], &c, 1, MSG_DONTWAIT) < 0); // it is open: not turned away
+    }
+    ::setrlimit(RLIMIT_NOFILE, &was);
     for (const auto s : accepted)
         ::close(s);
     for (const int s : clients)
