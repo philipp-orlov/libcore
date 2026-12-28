@@ -266,6 +266,64 @@ TEST(monitorSeesRoutesOfBothFamilies) {
     });
 }
 
+TEST(monitorSeesRules) {
+    inOwnNetwork([](Netlink& netlink) {
+        IoLoop loop;
+        int changes = 0;
+        NetworkMonitor monitor(loop, [&] { ++changes; }, std::chrono::milliseconds(10));
+        for (const int family : {4, 6}) {
+            Netlink::Rule rule;
+            rule.family = family;
+            rule.priority = 31999;
+            rule.table = 7777;
+            changes = 0;
+            if (const int error = netlink.addRule(rule)) {
+                std::printf("no rule for IPv%d (%s): skipped\n", family, std::strerror(error));
+                continue;
+            }
+            loop.addTimer(std::chrono::milliseconds(100), [&] { loop.stop(); });
+            loop.run();
+            CHECK(changes >= 1);
+        }
+    });
+}
+
+TEST(addingARouteAgainIsNoChange) {
+    inOwnNetwork([](Netlink& netlink) {
+        IoLoop loop;
+        const int lo = int(::if_nametoindex("lo"));
+        IpPrefix to;
+        CHECK(IpPrefix::parse("198.18.9.0/24", to));
+        CHECK_EQ(netlink.addRoute(to, lo), 0);
+        int changes = 0;
+        NetworkMonitor monitor(loop, [&] { ++changes; }, std::chrono::milliseconds(10));
+        CHECK_EQ(netlink.addRoute(to, lo), EEXIST);
+        loop.addTimer(std::chrono::milliseconds(100), [&] { loop.stop(); });
+        loop.run();
+        CHECK_EQ(changes, 0);
+    });
+}
+
+TEST(tunThatWasDeletedSaysSo) {
+    inOwnNetwork([](Netlink&) {
+        Tun tun;
+        Tun::Options options;
+        options.name = "coretest%d";
+        if (tun.open(options) != 0) {
+            std::printf("no TUN device: skipped\n");
+            return;
+        }
+        const auto handler = [](void*, std::uint8_t*, std::size_t) {};
+        while (tun.read(handler, nullptr)) {
+        }
+        CHECK_EQ(tun.error(), 0);
+        CHECK_EQ(std::system(("ip link del " + tun.name()).c_str()), 0);
+        CHECK(!tun.read(handler, nullptr) && tun.error() != 0);
+        tun.close();
+        CHECK(tun.open(options) == 0 && tun.error() == 0);
+    });
+}
+
 TEST(policyRules) {
     Netlink netlink;
     Netlink::Rule rule;

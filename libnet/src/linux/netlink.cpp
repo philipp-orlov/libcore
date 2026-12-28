@@ -147,6 +147,12 @@ int Netlink::setRoute(const IpPrefix& destination, int interfaceIndex, std::uint
     return talk(r);
 }
 
+int Netlink::addRoute(const IpPrefix& destination, int interfaceIndex, std::uint32_t table) {
+    Request r;
+    routeRequest(r, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, destination, interfaceIndex, table);
+    return talk(r);
+}
+
 int Netlink::removeRoute(const IpPrefix& destination, int interfaceIndex, std::uint32_t table) {
     Request r;
     routeRequest(r, RTM_DELROUTE, 0, destination, interfaceIndex, table);
@@ -212,7 +218,8 @@ NetworkMonitor::NetworkMonitor(IoLoop& loop, std::function<void()> changed, std:
     s.fd = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
     sockaddr_nl address{};
     address.nl_family = AF_NETLINK;
-    address.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+    address.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE |
+                        RTMGRP_IPV4_RULE | 1u << (RTNLGRP_IPV6_RULE - 1);
     if (s.fd < 0 || ::bind(s.fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0)
         return;
     s.watcher = std::make_unique<FdWatcher>(loop, s.fd);

@@ -31,6 +31,8 @@ public:
     /// A route to `destination` through a device, in place of one that is there. Interface 0: the lookup leaves this table
     /// for those destinations and goes on with the next rule (a "throw" route).
     int setRoute(const IpPrefix& destination, int interfaceIndex, std::uint32_t table = kMainTable);
+    /// The same, but one that is there stays as it is: EEXIST then, and nobody hears of a change.
+    int addRoute(const IpPrefix& destination, int interfaceIndex, std::uint32_t table = kMainTable);
     int removeRoute(const IpPrefix& destination, int interfaceIndex, std::uint32_t table = kMainTable);
 
     /// A policy rule: packets that match look in `table`. The rule with the lowest priority number comes first.
@@ -58,7 +60,7 @@ struct Interface {
 };
 std::vector<Interface> listInterfaces();
 
-/// Calls `changed` on the loop's thread some time after links, addresses or routes changed: once for changes that come
+/// Calls `changed` on the loop's thread some time after links, addresses, routes or policy rules changed: once for changes that come
 /// close together.
 class NetworkMonitor {
 public:

@@ -104,7 +104,7 @@ struct Tun::Impl {
         iovec vectors[kMaxJoined + 1];
     };
 
-    int fd = -1;
+    int fd = -1, error = 0;
     std::string name;
     bool offload = false;
     Stats stats;
@@ -189,6 +189,8 @@ const std::string& Tun::name() const noexcept {
     static const std::string kNone;
     return impl_ ? impl_->name : kNone;
 }
+int Tun::error() const noexcept { return impl_ ? impl_->error : 0; }
+
 const Tun::Stats& Tun::stats() const noexcept {
     static const Stats kNone;
     return impl_ ? impl_->stats : kNone;
@@ -201,8 +203,11 @@ bool Tun::read(Handler handler, void* context) {
     const std::size_t extra = t.offload ? sizeof(virtio_net_hdr) : 0;
     const ssize_t n = ::read(t.fd, t.memory.get(), extra + kMaxPacket + 1);
     ++t.stats.callsIn;
-    if (n < 0)
+    if (n < 0) {
+        if (errno != EINTR && errno != EAGAIN)
+            t.error = errno;
         return errno == EINTR;
+    }
     if (std::size_t(n) < extra + 20)
         return true;
     std::uint8_t* ip = t.memory.get() + extra;

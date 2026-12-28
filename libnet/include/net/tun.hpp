@@ -37,6 +37,9 @@ public:
     /// changed, and is valid during the call only. False when nothing waits.
     using Handler = void (*)(void* context, std::uint8_t* packet, std::size_t size);
     bool read(Handler handler, void* context);
+    /// Why the last read() failed when that will not pass, like EBADFD after someone deleted the device: fd() is readable
+    /// all the time then. Close, and open again. 0: it works.
+    int error() const noexcept;
 
     /// Gives a packet to the system, now or at flush(): `packet` stays valid, and is this object's to change, until then.
     void write(std::uint8_t* packet, std::size_t size) noexcept;
