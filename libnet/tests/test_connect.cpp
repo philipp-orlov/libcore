@@ -96,6 +96,7 @@ TEST(addresses)
     CHECK(net::resolveAddress("no-such-host.invalid", 80, address, length) != 0);
 }
 
+#if !defined(NET_READS_STAY) // the io_uring loop: a read given to the kernel completes
 TEST(aPendingReadIsWithdrawn)
 {
     net::IoLoop loop;
@@ -122,6 +123,7 @@ TEST(aPendingReadIsWithdrawn)
     CHECK_EQ(got, std::string("abc"));
     CHECK(!first);
 }
+#endif
 
 #if !defined(_WIN32)  // the loop has no Unix domain sockets on Windows
 TEST(unixDomainSockets)

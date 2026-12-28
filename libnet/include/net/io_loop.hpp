@@ -216,7 +216,7 @@ private:
 // Readiness of a descriptor the caller owns and keeps open (a pipe, a pidfd, a signalfd, a terminal): the
 // callback runs on the loop's thread for as long as the watcher is started and the descriptor is ready
 // (level-triggered: read or write until EAGAIN, or the callback comes again). The callback may stop or
-// destroy the watcher. The epoll backend implements it; the others throw std::logic_error from start().
+// destroy the watcher. On Windows start() throws std::logic_error.
 class FdWatcher
 {
 public:

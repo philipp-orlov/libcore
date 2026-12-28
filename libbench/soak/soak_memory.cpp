@@ -58,7 +58,13 @@ int main() {
     so.threads = 4;
     so.gauges.push_back({"pool_mapped_bytes", [&] { return pool.stats().mappedBytes; }});
     so.gauges.push_back({"pool_blocks_in_use", [&] { return pool.stats().blocksInUse; }});
-    so.gauges.push_back({"caching_segment_bytes", [&] { std::lock_guard<std::mutex> g(cachingMu); return caching.stats().segmentBytes; }});
+    // What the allocator keeps on top of the blocks in use. (With those it is a measure of the workload: 160 blocks of random
+    // sizes, whose sum alone goes up and down by nearly a fifth from one window to the next.)
+    so.gauges.push_back({"caching_idle_bytes", [&] {
+                             std::lock_guard<std::mutex> g(cachingMu);
+                             const auto s = caching.stats();
+                             return s.segmentBytes - s.allocatedBytes;
+                         }});
     so.gauges.push_back({"sessions_in_use", [&] { return sessions.stats().blocksInUse; }});
 
     const bench::SoakResult r = bench::runSoak(so, [&](unsigned t, const std::atomic<bool>& stop) -> std::uint64_t {
@@ -147,7 +153,7 @@ int main() {
         std::printf("FAIL: RSS grows %.1f KiB/min\n", rss->slopePerMinute / 1024);
         ok = false;
     }
-    for (const char* gauge : {"rss_bytes", "pool_mapped_bytes", "caching_segment_bytes"}) {
+    for (const char* gauge : {"rss_bytes", "pool_mapped_bytes", "caching_idle_bytes"}) {
         const bench::SoakSeries* s = r.find(gauge);
         if (s->windowGrowthPercent > 15.0) {
             std::printf("FAIL: %s windowed maximum grows %.1f %%\n", gauge, s->windowGrowthPercent);
@@ -158,6 +164,11 @@ int main() {
     if (st.blocksInUse != 0 || sessions.stats().blocksInUse != 0 || st.misuse != 0) {
         std::printf("FAIL: leak or misuse (pool in use %llu, sessions %llu, misuse %llu)\n", (unsigned long long)st.blocksInUse,
                     (unsigned long long)sessions.stats().blocksInUse, (unsigned long long)st.misuse);
+        ok = false;
+    }
+    if (const auto cs = caching.stats(); cs.allocatedBytes != 0 || cs.misuse != 0) {
+        std::printf("FAIL: leak or misuse (caching allocated %llu, misuse %llu)\n",
+                    (unsigned long long)cs.allocatedBytes, (unsigned long long)cs.misuse);
         ok = false;
     }
     std::printf("tasks run: %llu, log lines written/dropped: %llu/%llu\n", (unsigned long long)taskCount.load(),

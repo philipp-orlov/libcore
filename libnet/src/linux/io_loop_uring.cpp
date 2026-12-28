@@ -1,15 +1,12 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-#include "net/io_loop.hpp"
-#include "sched/task_queue.hpp"
-#include "sched/timer_heap.hpp"
-
 #include <liburing.h>
+#include <netdb.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
-#include <netdb.h>
 
 #include <atomic>
 #include <cerrno>
@@ -20,7 +17,10 @@
 #include <thread>
 #include <vector>
 
+#include "net/io_loop.hpp"
 #include "net/log.hpp"
+#include "sched/task_queue.hpp"
+#include "sched/timer_heap.hpp"
 
 // Linux backend on io_uring (built instead of the epoll one with
 // HTTP_WITH_IO_URING=ON; needs liburing and a 6.x kernel).
@@ -76,16 +76,7 @@ constexpr size_t kProvidedBufferBytes = 32 * 1024;
 constexpr unsigned kSubmissionEntries = 4096;
 constexpr unsigned kCompletionEntries = 16384;
 
-enum class OpKind : uint8_t
-{
-    None = 0,
-    Wakeup,
-    Accept,
-    Recv,
-    Send,
-    Cancel,
-    Provide
-};
+enum class OpKind : uint8_t { None = 0, Wakeup, Accept, Recv, Send, Cancel, Provide, Poll };
 constexpr int kBufferGroup = 0;
 
 // user_data: the operation's kind in the top byte, the owner's token below.
@@ -924,19 +915,89 @@ uint16_t TcpListener::localPort() const
     return ntohs(reinterpret_cast<const sockaddr_in*>(&address)->sin_port);
 }
 
-// FdWatcher: not implemented for the io_uring loop yet.
-struct FdWatcher::Impl
-{
+// ---------------------------------------------------------------------
+// FdWatcher
+// ---------------------------------------------------------------------
+
+// A one-shot poll, given again after each callback: that makes it level-triggered as the epoll one is (a descriptor that
+// is still ready completes at once), and it goes to the kernel with the round's other entries.
+struct FdWatcher::Impl : UringHandler {
+    IoLoop* loop = nullptr;
+    int fd = -1;
+    uint32_t events = 0;
+    bool armed = false; // a poll is with the kernel
+    std::function<void(uint32_t)> callback;
+
+    void arm() {
+        const unsigned mask =
+            ((events & Readable) ? unsigned(POLLIN | POLLRDHUP) : 0u) | ((events & Writable) ? unsigned(POLLOUT) : 0u);
+        io_uring_sqe* entry = loop->impl()->sqe();
+        io_uring_prep_poll_add(entry, fd, mask);
+        io_uring_sqe_set_data64(entry, makeUserData(OpKind::Poll, token));
+        armed = true;
+    }
+
+    // Withdraws the poll. What of it is still on its way finds no handler for its token.
+    void disarm() {
+        if (armed) {
+            io_uring_sqe* entry = loop->impl()->sqe();
+            io_uring_prep_cancel64(entry, makeUserData(OpKind::Poll, token), 0);
+            io_uring_sqe_set_data64(entry, makeUserData(OpKind::Cancel, 0));
+            armed = false;
+        }
+        loop->impl()->unregisterHandler(*this);
+    }
+
+    void onCompletion(OpKind kind, int result, unsigned, unsigned char*) override {
+        if (kind != OpKind::Poll)
+            return;
+
+        armed = false;
+        uint32_t out = 0;
+        if (result < 0) {
+            NET_LOG_ERROR("poll of descriptor %d failed: %s", fd, std::strerror(-result));
+            out = FdWatcher::Error;
+        } else {
+            if (result & POLLIN)
+                out |= FdWatcher::Readable;
+            if (result & POLLOUT)
+                out |= FdWatcher::Writable;
+            if (result & (POLLHUP | POLLRDHUP))
+                out |= FdWatcher::Hangup;
+            if (result & (POLLERR | POLLNVAL))
+                out |= FdWatcher::Error;
+        }
+        // The callback may stop, restart or destroy the watcher: what it runs stays alive until it returns, and this object
+        // until the round ends.
+        const uint64_t current = token;
+        auto keep = callback;
+        if (keep)
+            keep(out);
+        if (token == current && !armed && result >= 0)
+            arm();
+    }
 };
 
-FdWatcher::FdWatcher(IoLoop& loop, int fd) : loop_(loop), fd_(fd), impl_(std::make_shared<Impl>()) {}
-FdWatcher::~FdWatcher() = default;
-
-void FdWatcher::start(uint32_t, std::function<void(uint32_t)>)
-{
-    throw std::logic_error("FdWatcher is not implemented for the io_uring loop");
+FdWatcher::FdWatcher(IoLoop& loop, int fd) : loop_(loop), fd_(fd), impl_(std::make_shared<Impl>()) {
+    impl_->loop = &loop;
+    impl_->fd = fd;
 }
 
-void FdWatcher::stop() {}
+FdWatcher::~FdWatcher() {
+    stop();
+    loop_.impl()->graveyard.push_back(impl_);
+}
+
+void FdWatcher::start(uint32_t events, std::function<void(uint32_t)> callback) {
+    impl_->callback = std::move(callback);
+    if (impl_->armed && impl_->events == events)
+        return;
+    impl_->disarm(); // a new token: nothing of the poll before is taken for one of this
+    impl_->events = events;
+    loop_.impl()->registerHandler(impl_.get());
+    impl_->arm();
+}
+
+void FdWatcher::stop() { impl_->disarm(); }
 
 }  // namespace net

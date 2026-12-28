@@ -310,6 +310,87 @@ TEST(spinningLoopsTradeTasksWithNoneLost) {
     CHECK_EQ(result.get(), 10000);
 }
 
+#if !defined(_WIN32)
+// The memory of a read is its caller's again when its callback ran, also when that is because the connection was closed: what
+// arrived just before must not be written there by then.
+TEST(aClosedConnectionWritesNoMore) {
+    net::IoLoop loop;
+    std::vector<unsigned char> buffer(4096);
+    const char data[] = "late";
+    int wrong = 0;
+    for (int i = 0; i < 200; ++i) {
+        int s[2];
+        CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, s), 0);
+        auto c = std::make_unique<net::TcpConnection>(loop, s[0]);
+        bool ended = false;
+        c->asyncRead(buffer.data(), buffer.size(), [&](net::IoResult r) { ended = !r.ok; });
+        int rounds = 0;
+        const auto turn = [&] {
+            loop.post([&] { ++rounds; });
+            const int until = rounds + 1;
+            loop.runWhile([&] { return rounds < until; });
+        };
+        turn();
+        CHECK_EQ(sendAll(s[1], data, sizeof data), int(sizeof data));
+        c->close();
+        CHECK(ended);
+        std::fill(buffer.begin(), buffer.end(), static_cast<unsigned char>(0xAA));
+        turn();
+        turn();
+        wrong += std::any_of(buffer.begin(), buffer.end(), [](unsigned char b) { return b != 0xAA; });
+        ::close(s[1]);
+    }
+    CHECK_EQ(wrong, 0);
+}
+
+TEST(aWatchedDescriptorTellsAsLongAsItIsReady) {
+    net::IoLoop loop;
+    int s[2];
+    CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, s), 0);
+    auto w = std::make_unique<net::FdWatcher>(loop, s[0]);
+    int calls = 0, stale = 0;
+    std::uint32_t seen = 0;
+    // Nothing is read: it comes again and again.
+    w->start(net::FdWatcher::Readable, [&](std::uint32_t e) { ++calls, seen |= e; });
+    CHECK_EQ(sendAll(s[1], "x", 1), 1);
+    loop.runWhile([&] { return calls < 5; });
+    CHECK_EQ(seen, std::uint32_t(net::FdWatcher::Readable));
+    // Another callback and another event: the first is not heard of any more.
+    calls = 0;
+    seen = 0;
+    int other = 0;
+    w->start(net::FdWatcher::Writable, [&](std::uint32_t e) { ++other, seen |= e; });
+    loop.runWhile([&] { return other < 5; });
+    CHECK_EQ(calls, 0);
+    CHECK_EQ(seen, std::uint32_t(net::FdWatcher::Writable));
+    // Stopped, it is silent; started again from its own callback it goes on.
+    w->stop();
+    bool late = false;
+    loop.addTimer(20ms, [&] { late = true; });
+    other = 0;
+    loop.runWhile([&] { return !late; });
+    CHECK_EQ(other, 0);
+    w->start(net::FdWatcher::Readable, [&](std::uint32_t) {
+        ++stale;
+        w->start(net::FdWatcher::Readable | net::FdWatcher::Writable, [&](std::uint32_t e) { ++other, seen |= e; });
+    });
+    loop.runWhile([&] { return other < 3; });
+    CHECK_EQ(stale, 1);
+    CHECK((seen & net::FdWatcher::Readable) != 0);
+    // The other end goes; the callback destroys its watcher.
+    seen = 0;
+    w->start(net::FdWatcher::Readable, [&](std::uint32_t e) {
+        seen |= e;
+        if (e & net::FdWatcher::Hangup)
+            w.reset();
+    });
+    ::close(s[1]);
+    loop.runWhile([&] { return w != nullptr; });
+    CHECK((seen & net::FdWatcher::Hangup) != 0);
+    ::close(s[0]);
+}
+#endif
+
 #ifdef __linux__
 // A loop that ends while a timer or a task that never ran is all that holds a connection: that closes then, with the loop
 // still whole, and what waits on it learns so. (Only a sanitizer sees the difference when it goes wrong.)
