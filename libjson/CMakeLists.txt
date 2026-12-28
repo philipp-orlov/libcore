@@ -22,13 +22,15 @@ if(CORE_BUILD_TESTS)
     set_tests_properties(json_soak PROPERTIES TIMEOUT 300 LABELS soak)
 
     # The same parser on the snprintf/strtod path of a standard library without floating-point <charconv>
-    # (libstdc++ before 11, e.g. GCC 9 on JetPack 5).
-    add_executable(json_test_fallback tests/test_json.cpp src/json.cpp ${CMAKE_SOURCE_DIR}/libbase/src/number.cpp)
-    target_include_directories(json_test_fallback PRIVATE include)
-    target_link_libraries(json_test_fallback PRIVATE core::base)
-    target_compile_features(json_test_fallback PRIVATE cxx_std_17)
-    target_compile_definitions(json_test_fallback PRIVATE BASE_FP_CHARCONV=0)
-    add_test(NAME json_fallback COMMAND json_test_fallback)
+    # (libstdc++ before 11, e.g. GCC 9 on JetPack 5): not with MSVC, whose linker refuses the second definitions.
+    if(NOT MSVC)
+        add_executable(json_test_fallback tests/test_json.cpp src/json.cpp ${CMAKE_SOURCE_DIR}/libbase/src/number.cpp)
+        target_include_directories(json_test_fallback PRIVATE include)
+        target_link_libraries(json_test_fallback PRIVATE core::base)
+        target_compile_features(json_test_fallback PRIVATE cxx_std_17)
+        target_compile_definitions(json_test_fallback PRIVATE BASE_FP_CHARCONV=0)
+        add_test(NAME json_fallback COMMAND json_test_fallback)
+    endif()
 
     add_executable(json_fuzz fuzz/fuzz_json.cpp fuzz/fuzz_driver.cpp)
     target_link_libraries(json_fuzz PRIVATE core::json)
