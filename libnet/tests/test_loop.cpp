@@ -12,6 +12,10 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
+
 #include "mini_test.hpp"
 #include "net/io_loop.hpp"
 #include "sys/net.hpp"
@@ -341,6 +345,54 @@ TEST(aClosedConnectionWritesNoMore) {
         ::close(s[1]);
     }
     CHECK_EQ(wrong, 0);
+}
+
+// Out of descriptors, a listener turns away who comes and does not keep the loop busy; later it accepts again.
+TEST(aListenerWithoutDescriptorsWaits) {
+    net::IoLoop loop;
+    net::TcpListener listener(loop, "127.0.0.1", 0, false);
+    std::vector<net::socket_t> accepted;
+    const auto turnFor = [&](std::chrono::milliseconds time) {
+        bool over = false;
+        loop.addTimer(time, [&] { over = true; });
+        const auto before = loop.iteration();
+        loop.runWhile([&] { return !over; });
+        return loop.iteration() - before;
+    };
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(listener.localPort());
+    std::vector<int> clients;
+    for (int i = 0; i < 6; ++i)
+        clients.push_back(::socket(AF_INET, SOCK_STREAM, 0));
+    rlimit was{};
+    ::getrlimit(RLIMIT_NOFILE, &was);
+    const int next = ::dup(clients[0]); // the lowest that is free: from there on nothing is to be had
+    ::close(next);
+    rlimit none = was;
+    none.rlim_cur = static_cast<rlim_t>(next);
+    CHECK_EQ(::setrlimit(RLIMIT_NOFILE, &none), 0);
+    listener.asyncAccept([&](net::socket_t s) { accepted.push_back(s); }); // (io_uring keeps the limit of this moment)
+    for (int i = 0; i < 5; ++i)
+        CHECK_EQ(::connect(clients[size_t(i)], reinterpret_cast<sockaddr*>(&to), sizeof to), 0);
+    const auto rounds = turnFor(500ms);
+    ::setrlimit(RLIMIT_NOFILE, &was);
+    CHECK(rounds < 200);
+    CHECK_EQ(accepted.size(), std::size_t(0));
+    int away = 0;
+    for (int i = 0; i < 5; ++i) {
+        char c;
+        away += ::recv(clients[size_t(i)], &c, 1, MSG_DONTWAIT) == 0;
+    }
+    CHECK_EQ(away, 5);
+    CHECK_EQ(::connect(clients[5], reinterpret_cast<sockaddr*>(&to), sizeof to), 0);
+    turnFor(300ms);
+    CHECK_EQ(accepted.size(), std::size_t(1));
+    for (const auto s : accepted)
+        ::close(s);
+    for (const int s : clients)
+        ::close(s);
 }
 
 TEST(aWatchedDescriptorTellsAsLongAsItIsReady) {

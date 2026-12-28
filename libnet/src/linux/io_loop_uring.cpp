@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#include <fcntl.h>
 #include <liburing.h>
 #include <netdb.h>
 #include <poll.h>
@@ -301,6 +302,8 @@ struct IoLoop::Impl
         }
         if (UringHandler* handler = findHandler(tokenOf(userData)))
             handler->onCompletion(kind, cqe->res, cqe->flags, buffer);
+        else if (kind == OpKind::Accept && cqe->res >= 0)
+            closeSocket(cqe->res); // accepted for a listener that closed meanwhile
 
         // Whoever the data was for has consumed it by now, or is gone.
         if (buffer)
@@ -358,9 +361,16 @@ IoLoop::~IoLoop()
     if (impl_->wakeupFd >= 0)
         ::close(impl_->wakeupFd);
 
-    if (impl_->ringReady)
+    if (impl_->ringReady) {
+        // Connections the kernel accepted that no round took any more are descriptors like others.
+        unsigned head = 0;
+        io_uring_cqe* cqe = nullptr;
+        io_uring_for_each_cqe(&impl_->ring, head, cqe) {
+            if (kindOf(io_uring_cqe_get_data64(cqe)) == OpKind::Accept && cqe->res >= 0)
+                closeSocket(cqe->res);
+        }
         io_uring_queue_exit(&impl_->ring);
-
+    }
     std::free(impl_->buffers);
 }
 
@@ -803,14 +813,64 @@ const std::string& TcpConnection::peerAddress() const
 // TcpListener
 // ---------------------------------------------------------------------
 
-struct TcpListener::Impl : UringHandler
-{
+struct TcpListener::Impl : UringHandler, std::enable_shared_from_this<TcpListener::Impl> {
     IoLoop& loop;
     socket_t fd = kInvalidSocket;
     bool accepting = false;
+    bool paused = false;
     AcceptCallback onAccept;
+    // Held open so that, when the process is out of descriptors, one can be freed to accept-and-close what is queued: an
+    // accept given to the kernel again fails again at once, and the loop would spin on that.
+    int spareFd = -1;
+    std::chrono::steady_clock::time_point lastFdWarning{};
 
-    explicit Impl(IoLoop& l) : loop(l) {}
+    explicit Impl(IoLoop& l) : loop(l) { spareFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC); }
+    ~Impl() override {
+        if (spareFd >= 0)
+            ::close(spareFd);
+    }
+
+    // Turns away what is queued now, and looks again in a moment. (The kernel takes the descriptor before it looks for a
+    // connection: an accept given to it now would fail at once even with nobody there.)
+    void shed() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastFdWarning > std::chrono::seconds(1)) {
+            lastFdWarning = now;
+            NET_LOG_WARN("accept(): out of file descriptors, turning connections away");
+        }
+        pauseAccepting();
+        for (int i = 0; i < SOMAXCONN; ++i) {
+            if (spareFd < 0)
+                spareFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC); // a descriptor may have been freed since
+            if (spareFd < 0)
+                return; // cannot turn anyone away
+
+            ::close(spareFd);
+            const int client = ::accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (client >= 0)
+                ::close(client);
+            spareFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (client < 0)
+                return;
+        }
+    }
+
+    // Accepts nothing for a moment instead of failing time and again.
+    void pauseAccepting() {
+        try {
+            loop.addTimer(std::chrono::milliseconds(100), [self = weak_from_this()] {
+                const auto impl = self.lock();
+                if (!impl || !impl->paused)
+                    return;
+                impl->paused = false;
+                if (impl->fd != kInvalidSocket && !impl->accepting)
+                    impl->submitAccept();
+            });
+            paused = true;
+        } catch (const std::exception&) {
+            // No timer to be had: go on as before.
+        }
+    }
 
     void submitAccept()
     {
@@ -832,10 +892,15 @@ struct TcpListener::Impl : UringHandler
         if (result >= 0) {
             if (onAccept)
                 onAccept(result);
-        } else if (result != -ECANCELED && !wouldBlock(-result)) {
+            else
+                closeSocket(result);
+        } else if (result == -EMFILE || result == -ENFILE) {
+            shed();
+        } else if (result != -ECANCELED && result != -ECONNABORTED && result != -EINTR && !wouldBlock(-result)) {
             NET_LOG_WARN("accept() failed: %s", std::strerror(-result));
+            pauseAccepting();
         }
-        if (!accepting && fd != kInvalidSocket)
+        if (!accepting && !paused && fd != kInvalidSocket)
             submitAccept();
     }
 };
