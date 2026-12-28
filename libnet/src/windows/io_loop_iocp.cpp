@@ -118,6 +118,8 @@ struct IocpOp : OVERLAPPED
 struct IocpHandler
 {
     virtual void onComplete(IocpOp* op, DWORD bytesTransferred, bool ok, int errorCode) = 0;
+    // `op` has completed, and the loop that would dispatch it ends: what the operation held is let go, no callback runs.
+    virtual void letGo(IocpOp* op) = 0;
     virtual ~IocpHandler() = default;
 };
 
@@ -186,6 +188,22 @@ struct IoLoop::Impl
         }
     }
 
+    // What was closed has its pending operations aborted, and each of them holds its connection or listener until it is
+    // taken off the port. Letting go of one can close others: until there are none. (A caller's own Completion is left
+    // alone: it is the caller's to destroy, and may be gone.)
+    void letGoOfOperations() {
+        OVERLAPPED_ENTRY entries[kCompletionBatch];
+        ULONG count = 0;
+        while (GetQueuedCompletionStatusEx(iocp, entries, kCompletionBatch, &count, 0, FALSE) && count) {
+            for (ULONG index = 0; index < count; ++index) {
+                if (!entries[index].lpOverlapped || entries[index].lpCompletionKey == kCompletionKey)
+                    continue;
+                reinterpret_cast<IocpHandler*>(entries[index].lpCompletionKey)
+                    ->letGo(static_cast<IocpOp*>(entries[index].lpOverlapped));
+            }
+        }
+    }
+
     void drainPostedTasks()
     {
         if (tasks.hasPending())
@@ -210,6 +228,7 @@ IoLoop::~IoLoop()
     // Timers and tasks may hold the last reference to a connection, which then closes: with all of the loop still there.
     impl_->timers.clear();
     impl_->tasks.clear();
+    impl_->letGoOfOperations();
 
     if (impl_->iocp)
         CloseHandle(impl_->iocp);
@@ -487,6 +506,10 @@ struct TcpConnection::Impl : IocpHandler, std::enable_shared_from_this<TcpConnec
     }
 
     size_t pendingReadCap = 0;
+
+    void letGo(IocpOp* op) override {
+        const auto last = std::move(op->kind == OpKind::Read ? readSelf : writeSelf); // may be the last reference
+    }
 
     void onComplete(IocpOp* op, DWORD bytesTransferred, bool ok, int errorCode) override
     {
@@ -768,6 +791,13 @@ struct TcpListener::Impl : IocpHandler, std::enable_shared_from_this<TcpListener
         } catch (...) {
             NET_LOG_ERROR("accept: cannot schedule a retry; the listener has stopped accepting");
         }
+    }
+
+    void letGo(IocpOp*) override {
+        const auto last = std::move(acceptSelf); // may be the last reference
+        if (pendingAcceptSocket != kInvalidSocket)
+            closeSocket(pendingAcceptSocket);
+        pendingAcceptSocket = kInvalidSocket;
     }
 
     void onComplete(IocpOp*, DWORD, bool ok, int errorCode) override
