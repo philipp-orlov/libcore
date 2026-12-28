@@ -297,6 +297,12 @@ IoLoop::IoLoop(size_t taskCapacity, size_t timerCapacity)
 
 IoLoop::~IoLoop()
 {
+    // Timers and tasks may hold the last reference to a connection, which then closes: with all of the loop still there.
+    impl_->timers.clear();
+    impl_->tasks.clear();
+    while (!impl_->graveyard.empty())
+        std::vector<std::shared_ptr<void>>().swap(impl_->graveyard);
+
     if (impl_->wakeupFd >= 0)
         ::close(impl_->wakeupFd);
 

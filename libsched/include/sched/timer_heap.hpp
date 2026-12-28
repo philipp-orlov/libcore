@@ -120,6 +120,18 @@ public:
         return true;
     }
 
+    // Lets go of all callbacks, none of which runs. What one of them owned may cancel or add timers as it goes.
+    void clear()
+    {
+        for (;;) {
+            Callback retired;  // destroyed after the lock is released
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (heap_.empty())
+                return;
+            retired = remove(heap_[0]);
+        }
+    }
+
     // How long a loop may sleep: until the earliest timer is due, or with no
     // limit (-1) while none is armed. Arming or moving a timer wakes a loop
     // that sleeps (IoLoop::addTimer, refreshTimer), so an idle loop need not

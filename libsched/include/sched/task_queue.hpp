@@ -81,6 +81,20 @@ public:
         drain(true);
     }
 
+    // Takes no more, and lets go of what is queued without running it.
+    void clear()
+    {
+        std::vector<Fn> tasks;
+        std::array<Fn, 4> controls;  // both destroyed after the lock is released
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+        tasks.swap(tasks_);
+        tasks_.resize(tasks.size());
+        controls.swap(controls_);
+        head_ = count_ = controlHead_ = controlCount_ = 0;
+        pending_.store(0);
+    }
+
 private:
     // Runs what was queued when it started, taking tasks out a batch at a
     // time under one lock; each one's slot is free again before it runs, so

@@ -310,4 +310,45 @@ TEST(spinningLoopsTradeTasksWithNoneLost) {
     CHECK_EQ(result.get(), 10000);
 }
 
+#ifdef __linux__
+// A loop that ends while a timer or a task that never ran is all that holds a connection: that closes then, with the loop
+// still whole, and what waits on it learns so. (Only a sanitizer sees the difference when it goes wrong.)
+TEST(aLoopThatEndsLetsGoOfConnections) {
+    struct Holder {
+        std::shared_ptr<net::TcpConnection> connection;
+        std::function<void()> atEnd;
+        ~Holder() { atEnd(); }
+    };
+    int ended = 0, told = 0;
+    {
+        auto loop = std::make_unique<net::IoLoop>();
+        std::vector<int> others;
+        for (int way = 0; way < 3; ++way) {
+            int fds[2];
+            CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0);
+            others.push_back(fds[1]);
+            auto holder = std::make_shared<Holder>();
+            holder->connection = std::make_shared<net::TcpConnection>(*loop, fds[0]);
+            const std::uint64_t other = loop->addTimer(1h, [] {});
+            holder->atEnd = [&ended, l = loop.get(), other] {
+                ++ended;
+                l->cancelTimer(other); // the owner tidies up as usual
+            };
+            holder->connection->asyncRead(nullptr, 0, [&told](net::IoResult r) { told += !r.ok; });
+            if (way == 0)
+                loop->addTimer(1h, [holder] {});
+            else if (way == 1)
+                loop->post([holder] {});
+            else
+                loop->postControl([holder] {});
+        }
+        loop.reset();
+        CHECK_EQ(ended, 3);
+        CHECK_EQ(told, 3);
+        for (const int fd : others)
+            ::close(fd);
+    }
+}
+#endif
+
 int main() { return tst::runAll("net_loop"); }

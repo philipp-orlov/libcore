@@ -836,7 +836,7 @@ void ChainDeflater::run() noexcept
     };
     const std::uint8_t* const base = data;
     const std::size_t end = size, stop = end >= 4 ? end - 3 : 0;  // from `stop` on there are no four bytes
-    const unsigned width = unsigned(std::bit_width(end)), bits4 = std::clamp(width, 9u, 15u), bits3 = std::min(bits4, 12u);
+    const unsigned width = 64 - unsigned(std::countl_zero(std::uint64_t(end))), bits4 = std::clamp(width, 9u, 15u), bits3 = std::min(bits4, 12u);
     std::memset(last3, 0, sizeof(std::uint16_t) << bits3);
     std::memset(last4, 0, sizeof(std::uint16_t) << bits4);
     std::memset(litFreq, 0, sizeof litFreq);
