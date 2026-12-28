@@ -80,6 +80,9 @@ TEST(hugeRequestFailsCleanly) {
     CHECK(threw);
 }
 
+// Pages by which two readings of the resident size can be off: Linux (6.2 and later) counts per processor.
+constexpr std::size_t kInexact = 512;
+
 TEST(discardReturnsPagesToTheOs) {
     const std::size_t page = sys::pageSize();
     const std::size_t pages = 4096;  // 16 MiB
@@ -88,7 +91,7 @@ TEST(discardReturnsPagesToTheOs) {
     const std::size_t before = sys::residentBytes();
     sys::vmDiscard(r.base, r.bytes);
     const std::size_t after = sys::residentBytes();
-    CHECK(before >= after + (pages - 64) * page);
+    CHECK(before >= after + (pages - kInexact) * page);
 #if !defined(__APPLE__)
     CHECK_EQ(static_cast<unsigned char*>(r.base)[page * 17], 0);  // reads as zero again (macOS: old or zero bytes)
 #endif
@@ -102,7 +105,7 @@ TEST(prefaultMakesSharedMemoryResident) {
     const std::size_t before = sys::residentBytes();
     sys::vmPrefault(shm.data(), shm.size());
     const std::size_t after = sys::residentBytes();
-    CHECK(after >= before + bytes - (std::size_t{256} << 10));
+    CHECK(after >= before + bytes - kInexact * sys::pageSize());
     CHECK_EQ(static_cast<unsigned char*>(shm.data())[12345], 0);   // contents untouched
     sys::vmPrefault(nullptr, 0);                                    // no-op
 }

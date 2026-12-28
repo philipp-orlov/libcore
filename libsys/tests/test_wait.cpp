@@ -19,7 +19,16 @@ TEST(timesOut) {
     std::atomic<std::uint32_t> w{0};
     const auto t0 = std::chrono::steady_clock::now();
     CHECK(sys::waitOnAddress(w, 0, 30ms) == sys::WaitResult::TimedOut);
-    CHECK(std::chrono::steady_clock::now() - t0 >= 25ms);
+    CHECK(std::chrono::steady_clock::now() - t0 >= 30ms);
+}
+
+TEST(aWaitOfLessThanAMillisecondIsOne) {
+    std::atomic<std::uint32_t> w{0};
+    for (int i = 0; i < 5; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(sys::waitOnAddress(w, 0, 300us) == sys::WaitResult::TimedOut);
+        CHECK(std::chrono::steady_clock::now() - t0 >= 300us);
+    }
 }
 
 TEST(wakeAllReleasesEveryWaiter) {

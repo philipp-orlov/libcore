@@ -60,16 +60,26 @@ void wakeAll(std::atomic<std::uint32_t>& word) noexcept {
     ::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
 
-#elif defined(_WIN32)   // NOT BUILT OR RUN on this machine: WaitOnAddress (Windows 8+, needs Synchronization.lib).
+#elif defined(_WIN32)   // WaitOnAddress (Windows 8+, needs Synchronization.lib).
 
 WaitResult waitOnAddress(std::atomic<std::uint32_t>& word, std::uint32_t expected, std::chrono::nanoseconds timeout) noexcept {
     if (word.load(std::memory_order_acquire) != expected)
         return WaitResult::Changed;
-    const DWORD ms = timeout.count() < 0 ? INFINITE : static_cast<DWORD>(std::min<std::int64_t>(timeout.count() / 1000000, 0xFFFFFFFELL));
     std::uint32_t compare = expected;
-    if (::WaitOnAddress(&word, &compare, sizeof compare, ms))
-        return WaitResult::Woken;
-    return ::GetLastError() == ERROR_TIMEOUT ? WaitResult::TimedOut : WaitResult::Woken;
+    // The system counts whole milliseconds and may end up to a clock tick early: rounded up, and waited again until the
+    // time is over. (Rounded down, a wait of less than a millisecond is none, and the caller's loop spins.)
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        DWORD ms = INFINITE;
+        if (timeout.count() >= 0) {
+            const auto left = timeout - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+            if (left.count() <= 0)
+                return WaitResult::TimedOut;
+            ms = static_cast<DWORD>(std::min<std::int64_t>((left.count() - 1) / 1000000 + 1, 0xFFFFFFFELL));
+        }
+        if (::WaitOnAddress(&word, &compare, sizeof compare, ms) || ::GetLastError() != ERROR_TIMEOUT)
+            return WaitResult::Woken;
+    }
 }
 void wakeOne(std::atomic<std::uint32_t>& word) noexcept { ::WakeByAddressSingle(&word); }
 void wakeAll(std::atomic<std::uint32_t>& word) noexcept { ::WakeByAddressAll(&word); }
