@@ -69,7 +69,7 @@ public:
 
     void prewarm(std::size_t cls, std::size_t blocks) noexcept;
     void seal() noexcept;                           // no new mappings; borrow-or-refuse from now on
-    void trim() noexcept;                           // age out idle large blocks now (pages go back, mappings stay)
+    void trim(bool forcePages = false) noexcept;    // age out idle large blocks now (pages go back, mappings stay)
     void releaseIdleLarge() noexcept;               // unmap every idle large block; small slabs stay
     Stats stats() const noexcept;
     // Bytes held by idle large blocks only (the small classes' free blocks are not counted).

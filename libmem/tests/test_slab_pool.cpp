@@ -55,6 +55,24 @@ TEST(blocksAreAlignedDistinctAndReusable) {
     CHECK_EQ(pool.stats().mapCalls, mapsBefore);
 }
 
+TEST(freeBlocksOfAPageGiveEveryPageBack) {
+    SlabPoolOptions o;
+    o.blockBytes = sys::pageSize();
+    o.slabBytes = 128 * sys::pageSize();
+    o.threadCacheBlocks = 0;
+    SlabPool pool(o);
+    std::vector<void*> blocks;
+    for (int i = 0; i < 64; ++i) {
+        blocks.push_back(pool.tryAcquire());
+        CHECK(blocks.back() != nullptr);
+        CHECK_EQ(reinterpret_cast<std::uintptr_t>(blocks.back()) % sys::pageSize(), 0u);
+    }
+    for (void* p : blocks)
+        CHECK(pool.release(p));
+    CHECK_EQ(pool.stats().blocksInUse, 0u);
+    CHECK(pool.trimFree() >= 63 * sys::pageSize());
+}
+
 TEST(blocksUnderSixtyFourBytes) {
     for (const std::size_t block : {std::size_t{16}, std::size_t{32}, std::size_t{48}}) {
         SlabPool pool(opts(block));

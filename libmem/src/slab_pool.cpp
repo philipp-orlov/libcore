@@ -117,15 +117,20 @@ SlabPool::SlabPool(const SlabPoolOptions& o)
     : blockBytes_(o.blockBytes),
       slabBytes_(o.slabBytes),
       blocksPerSlab_([&] {
+          // Blocks of a page or more start on a page, so that a free one has whole pages to give back.
+          const std::size_t align = o.blockBytes >= sys::pageSize() ? sys::pageSize() : std::size_t{64};
           std::size_t blocks = o.slabBytes / o.blockBytes;
           for (;;) {
-              const std::size_t header = (offsetof(Slab, bits) + 24 * bitmapWordsFor(blocks) + 63) & ~std::size_t{63};
+              const std::size_t header = (offsetof(Slab, bits) + 24 * bitmapWordsFor(blocks) + align - 1) & ~(align - 1);
               if (header + blocks * o.blockBytes <= o.slabBytes)
                   return blocks;
               --blocks;
           }
       }()),
-      firstBlockOffset_((offsetof(Slab, bits) + 24 * bitmapWordsFor(blocksPerSlab_) + 63) & ~std::size_t{63}),
+      firstBlockOffset_([&] {
+          const std::size_t align = o.blockBytes >= sys::pageSize() ? sys::pageSize() : std::size_t{64};
+          return (offsetof(Slab, bits) + 24 * bitmapWordsFor(blocksPerSlab_) + align - 1) & ~(align - 1);
+      }()),
       bitmapWords_(bitmapWordsFor(blocksPerSlab_)),
       shardCount_(o.shards ? o.shards : 1),
       maxSlabs_(o.maxSlabs ? o.maxSlabs : 1),
@@ -321,6 +326,12 @@ void SlabPool::pushToShard(void* const* blocks, std::size_t count) noexcept {
     sh.freeCount += count;
     pushedSinceTrim_.fetch_add(count, std::memory_order_relaxed);
     while (count) {
+        // The head batch takes more while it has room: blocks released one at a time would each be a batch, and none free.
+        if (auto* head = static_cast<FreeBatch*>(sh.freeHead); head && head->count < room) {
+            head->items[head->count++] = *blocks++;
+            --count;
+            continue;
+        }
         // The oldest holds the others: the newest come out first, the most likely to be in the cache still.
         auto* batch = static_cast<FreeBatch*>(blocks[0]);
         const std::size_t held = std::min(room, count - 1);
@@ -466,14 +477,19 @@ void SlabPool::sampleInUse(ThreadSlot& s) noexcept {
 }
 
 void* SlabPool::tryAcquire() noexcept {
-    if (BASE_UNLIKELY(t_cacheGone)) {   // late in thread teardown: straight to the shared lists, counted globally
+    // No thread cache, or late in thread teardown: straight to the shared lists, counted globally.
+    if (BASE_UNLIKELY(t_cacheGone || cacheBlocks_ == 0)) {
         void* p = nullptr;
         if (refillBatch(&p, 1) == 0)
             return nullptr;
         if (verify_)
             markAllocated(p);
         retiredAcquires_.fetch_add(1, std::memory_order_relaxed);
-        retiredInUse_.fetch_add(1, std::memory_order_relaxed);
+        const std::int64_t inUse = retiredInUse_.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::uint64_t peak = counters_.peakBlocksInUse.load(std::memory_order_relaxed);
+        while (cacheBlocks_ == 0 && inUse > 0 && static_cast<std::uint64_t>(inUse) > peak &&
+               !counters_.peakBlocksInUse.compare_exchange_weak(peak, static_cast<std::uint64_t>(inUse), std::memory_order_relaxed)) {
+        }
         return p;
     }
     ThreadSlot& s = bind();
@@ -502,7 +518,7 @@ bool SlabPool::release(void* p) noexcept {
     else
         std::memset(p, 0xDD, blockBytes_);
 #endif
-    if (BASE_UNLIKELY(t_cacheGone)) {
+    if (BASE_UNLIKELY(t_cacheGone || cacheBlocks_ == 0)) {
         pushToShard(&p, 1);
         retiredReleases_.fetch_add(1, std::memory_order_relaxed);
         retiredInUse_.fetch_sub(1, std::memory_order_relaxed);
@@ -543,17 +559,28 @@ Stats SlabPool::stats() const noexcept {
 
 std::size_t SlabPool::trimFree() noexcept {
     const std::size_t page = sys::pageSize();
-    if (blockBytes_ < 2 * page)
+    if (blockBytes_ < page)
         return 0;
+    // The whole pages of a range go back; the count is of those.
+    const auto discard = [page](void* p, std::size_t len) noexcept -> std::size_t {
+        const auto at = reinterpret_cast<std::uintptr_t>(p);
+        const std::uintptr_t first = (at + page - 1) & ~(page - 1);
+        const std::uintptr_t last = (at + len) & ~(page - 1);
+        if (last <= first)
+            return 0;
+        sys::vmDiscard(p, len);
+        return last - first;
+    };
     std::size_t offered = 0;
     for (unsigned i = 0; i < shardCount_; ++i) {
         std::lock_guard<std::mutex> g(shards_[i].mu);
         // The blocks a batch lists hold nothing; the batch's own block holds the list.
         for (auto* batch = static_cast<FreeBatch*>(shards_[i].freeHead); batch; batch = static_cast<FreeBatch*>(batch->next)) {
-            for (std::size_t k = 0; k < batch->count; ++k) {
-                sys::vmDiscard(static_cast<char*>(batch->items[k]) + sizeof(void*), blockBytes_ - sizeof(void*));
-                offered += blockBytes_ - page;
-            }
+            for (std::size_t k = 0; k < batch->count; ++k)
+                offered += discard(batch->items[k], blockBytes_);
+            const std::size_t used = offsetof(FreeBatch, items) + batch->count * sizeof(void*);
+            if (blockBytes_ > used)
+                offered += discard(reinterpret_cast<char*>(batch) + used, blockBytes_ - used);
         }
     }
     return offered;

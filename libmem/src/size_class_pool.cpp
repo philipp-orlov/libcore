@@ -85,7 +85,6 @@ bool movePages(void*, std::size_t, std::size_t, void*) noexcept { return false; 
 }  // namespace
 
 SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options)), table_(options_.classes) {
-    lastPageTrimNs_.store(sys::monotonicNs(), std::memory_order_relaxed);
     firstLargeClass_ = table_.count();
     for (std::size_t c = 0; c < table_.count(); ++c)
         if (table_.bytesOf(c) > options_.smallLimit) {
@@ -516,15 +515,14 @@ void SizeClassPool::ageIdle(std::uint64_t nowNs) noexcept {
     }
 }
 
-void SizeClassPool::trim() noexcept {
+void SizeClassPool::trim(bool forcePages) noexcept {
     ageIdle(~std::uint64_t{0});
-    // Pages of small free blocks go back at most once a second, the first a second after the pool was made: a caller
-    // that trims after each collection would otherwise give back pages the next allocations fault in again, and a short
-    // program would pay for giving back memory just before it ends.
+    // Pages of small free blocks go back at most once a second (the first call, and a forced one, at once): a caller
+    // that trims after each collection would otherwise give back pages the next allocations fault in again.
     constexpr std::uint64_t kPageTrimIntervalNs = 1'000'000'000ull;
     const std::uint64_t now = sys::monotonicNs();
     std::uint64_t last = lastPageTrimNs_.load(std::memory_order_relaxed);
-    const bool pages = now - last >= kPageTrimIntervalNs &&
+    const bool pages = (forcePages || last == 0 || now - last >= kPageTrimIntervalNs) &&
                        lastPageTrimNs_.compare_exchange_strong(last, now, std::memory_order_relaxed);
     auto* arr = static_cast<SlabPool*>(smallStorage_);
     for (std::size_t c = 0; c < smallCount_; ++c) {
