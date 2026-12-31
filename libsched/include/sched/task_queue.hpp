@@ -18,12 +18,12 @@ namespace sched {
 
 // Bounded many-producer queue drained by one reactor thread: a normal lane of `capacity` slots plus 4 control slots
 // that stay available when the normal lane is full. Moved from libhttp; the callable type is a parameter, the
-// default being the heap-free inline function.
+// default being the heap-free inline function. The slots are made as they are needed, from 64 and twice as many each time.
 template <class Fn = base::InlineFunction<void(), 48>>
 class BasicTaskQueue
 {
 public:
-    explicit BasicTaskQueue(size_t capacity) : tasks_(capacity)
+    explicit BasicTaskQueue(size_t capacity) : tasks_(std::min(capacity, kFirstSlots)), limit_(capacity)
     {
         if (!capacity)
             throw std::invalid_argument("reactor task capacity must be positive");
@@ -46,8 +46,11 @@ public:
             ++controlCount_;
         } else {
             if (count_ == tasks_.size()) {
-                ++rejectedTasks_;
-                return false;
+                if (count_ == limit_) {
+                    ++rejectedTasks_;
+                    return false;
+                }
+                grow();
             }
 
             tasks_[(head_ + count_) % tasks_.size()] = std::move(callback);
@@ -89,13 +92,25 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         closed_ = true;
         tasks.swap(tasks_);
-        tasks_.resize(tasks.size());
+        tasks_.resize(std::min(limit_, kFirstSlots));
         controls.swap(controls_);
         head_ = count_ = controlHead_ = controlCount_ = 0;
         pending_.store(0);
     }
 
 private:
+    static constexpr size_t kFirstSlots = 64;
+
+    // Under the lock, with every slot taken: more of them, the oldest task first.
+    void grow()
+    {
+        std::vector<Fn> larger(std::min(limit_, tasks_.size() * 2));
+        for (size_t index = 0; index < count_; ++index)
+            larger[index] = std::move(tasks_[(head_ + index) % tasks_.size()]);
+        tasks_.swap(larger);
+        head_ = 0;
+    }
+
     // Runs what was queued when it started, taking tasks out a batch at a
     // time under one lock; each one's slot is free again before it runs, so
     // a task may queue another even on a full queue.
@@ -141,6 +156,7 @@ private:
 
     mutable std::mutex mutex_;
     std::vector<Fn> tasks_;
+    const size_t limit_;
     std::array<Fn, 4> controls_;
     size_t head_ = 0;
     size_t count_ = 0;

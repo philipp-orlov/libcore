@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -90,8 +91,8 @@ struct IoLoop::Impl
     uint64_t iteration = 0;
     std::chrono::steady_clock::time_point roundStart = std::chrono::steady_clock::now();
 
-    sched::BasicTaskQueue<std::function<void()>> tasks;
-    sched::BasicTimerHeap<std::function<void()>> timers;
+    sched::BasicTaskQueue<TaskCallback> tasks;
+    sched::BasicTimerHeap<TimerCallback> timers;
 
     // Handlers are referenced from kqueue by a token -- slot index plus a
     // generation -- rather than by pointer, so an event already fetched for a
@@ -113,7 +114,14 @@ struct IoLoop::Impl
     // still refer to them (a connection's Impl closed from inside its own
     // completion callback, say), kept alive until the round has finished.
     std::vector<std::shared_ptr<void>> graveyard;
-    std::unique_ptr<unsigned char[]> receiveBuffer{new unsigned char[kReceiveBufferBytes]};
+    std::unique_ptr<unsigned char[]> receiveBuffer;  // made by the first read into it
+    unsigned char* receiveSpace()
+    {
+        if (!receiveBuffer)
+            receiveBuffer.reset(new unsigned char[kReceiveBufferBytes]);
+        return receiveBuffer.get();
+    }
+    struct kevent events[512];  // of a round
     // While a callback is handed receiveBuffer: a read nested in it (a TLS stream pumped by a send from that callback,
     // say) must not recv into the bytes the callback is still consuming, so it waits for the loop's top level.
     bool receiveBufferBusy = false;
@@ -206,7 +214,7 @@ struct IoLoop::Impl
 
     int computeTimeoutMilliseconds()
     {
-        return timers.waitMilliseconds(sched::BasicTimerHeap<std::function<void()>>::Clock::now());
+        return timers.waitMilliseconds(sched::BasicTimerHeap<TimerCallback>::Clock::now());
     }
 
     void fireExpiredTimers()
@@ -227,7 +235,7 @@ struct IoLoop::Impl
             } catch (...) {
                 NET_LOG_ERROR("Timer callback threw");
             }
-            now = sched::BasicTimerHeap<std::function<void()>>::Clock::now();
+            now = sched::BasicTimerHeap<TimerCallback>::Clock::now();
         }
     }
 
@@ -283,7 +291,7 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
     impl_->started.store(true);
 
     impl_->loopThreadId = std::this_thread::get_id();
-    std::vector<struct kevent> events(1024);
+    struct kevent(&events)[512] = impl_->events;
 
     bool hadWork = false;  // the round before ran an event or a task
     // Spins in vain, each counted twice, less the others: the more there are, the more of the next spins are left out, up
@@ -316,7 +324,7 @@ void IoLoop::runWhile(const std::function<bool()>& keepGoing)
             timespec wait{};
             wait.tv_sec = timeoutMs / 1000;
             wait.tv_nsec = long(timeoutMs % 1000) * 1000000;
-            n = ::kevent(impl_->kq, nullptr, 0, events.data(), static_cast<int>(events.size()), timeoutMs < 0 ? nullptr : &wait);
+            n = ::kevent(impl_->kq, nullptr, 0, events, static_cast<int>(std::size(events)), timeoutMs < 0 ? nullptr : &wait);
             impl_->sleeping.store(false);
         }
         hadWork = n > 0 || impl_->tasks.hasPending();
@@ -369,13 +377,13 @@ void IoLoop::stop()
     impl_->wakeUp();
 }
 
-void IoLoop::post(std::function<void()> callback)
+void IoLoop::post(TaskCallback callback)
 {
     if (!tryPost(std::move(callback)))
         throw std::runtime_error("reactor task queue is full or stopped");
 }
 
-bool IoLoop::tryPost(std::function<void()> callback)
+bool IoLoop::tryPost(TaskCallback callback)
 {
     if (!impl_->tasks.tryPush(std::move(callback)))
         return false;
@@ -384,7 +392,7 @@ bool IoLoop::tryPost(std::function<void()> callback)
     return true;
 }
 
-void IoLoop::postControl(std::function<void()> callback)
+void IoLoop::postControl(TaskCallback callback)
 {
     if (!impl_->tasks.tryPush(std::move(callback), true))
         throw std::runtime_error("reactor control queue is full or stopped");
@@ -410,7 +418,7 @@ size_t IoLoop::pendingTasks() const
 uint64_t IoLoop::addTimer(std::chrono::milliseconds delay, TimerCallback callback)
 {
     const uint64_t id =
-        impl_->timers.tryAdd(sched::BasicTimerHeap<std::function<void()>>::after(delay), std::move(callback));
+        impl_->timers.tryAdd(sched::BasicTimerHeap<TimerCallback>::after(delay), std::move(callback));
     if (!id)
         throw std::runtime_error("reactor timer capacity exhausted");
 
@@ -425,7 +433,7 @@ void IoLoop::cancelTimer(uint64_t id)
 
 bool IoLoop::refreshTimer(uint64_t id, std::chrono::milliseconds delay)
 {
-    if (!impl_->timers.refresh(id, sched::BasicTimerHeap<std::function<void()>>::after(delay)))
+    if (!impl_->timers.refresh(id, sched::BasicTimerHeap<TimerCallback>::after(delay)))
         return false;
 
     impl_->wakeUp();
@@ -515,7 +523,7 @@ struct TcpConnection::Impl : EventHandler
             }
             return;
         }
-        unsigned char* target = readBuf ? readBuf : loop.impl()->receiveBuffer.get();
+        unsigned char* target = readBuf ? readBuf : loop.impl()->receiveSpace();
         const size_t capacity = readBuf ? readCap : kReceiveBufferBytes;
         ssize_t n;
         do {

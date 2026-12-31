@@ -70,6 +70,21 @@ int main()
     if (failures.failedTasks() != 1 || state.invoked != 4)
         return 5;
 
+    // More tasks than the first slots: in their order, up to the capacity, from a place in the middle.
+    sched::TaskQueue many(300);
+    int next = 0, wrong = 0;
+    for (int i = 0; i < 40; ++i)
+        many.tryPush([] {});
+    many.drain();
+    for (int i = 0; i < 300; ++i)
+        if (!many.tryPush([&next, &wrong, i] { wrong += next++ != i; }))
+            return 6;
+    if (many.tryPush([] {}) || many.rejectedTasks() != 1)
+        return 7;
+    many.drain();
+    if (next != 300 || wrong || many.hasPending())
+        return 8;
+
     std::puts(
         "reactor tasks: bounded slots, reserved controls, recursive posting, shutdown drain and "
         "exception containment passed");

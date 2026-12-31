@@ -126,8 +126,8 @@ struct IoLoop::Impl
     uint64_t iteration = 0;
     std::chrono::steady_clock::time_point roundStart = std::chrono::steady_clock::now();
 
-    sched::BasicTaskQueue<std::function<void()>> tasks;
-    sched::BasicTimerHeap<std::function<void()>> timers;
+    sched::BasicTaskQueue<TaskCallback> tasks;
+    sched::BasicTimerHeap<TimerCallback> timers;
 
     // Handlers are referenced from the kernel by a token -- slot index plus
     // a generation (24 bits; the top byte of user_data is the operation
@@ -248,7 +248,7 @@ struct IoLoop::Impl
 
     int computeTimeoutMilliseconds()
     {
-        return timers.waitMilliseconds(sched::BasicTimerHeap<std::function<void()>>::Clock::now());
+        return timers.waitMilliseconds(sched::BasicTimerHeap<TimerCallback>::Clock::now());
     }
 
     void fireExpiredTimers()
@@ -258,7 +258,7 @@ struct IoLoop::Impl
 
         for (size_t fired = 0; fired < timers.capacity(); ++fired) {
             TimerCallback callback;
-            if (!timers.popDue(sched::BasicTimerHeap<std::function<void()>>::Clock::now(), callback))
+            if (!timers.popDue(sched::BasicTimerHeap<TimerCallback>::Clock::now(), callback))
                 break;
 
             try {
@@ -476,13 +476,13 @@ void IoLoop::stop()
     impl_->wakeUp();
 }
 
-void IoLoop::post(std::function<void()> callback)
+void IoLoop::post(TaskCallback callback)
 {
     if (!tryPost(std::move(callback)))
         throw std::runtime_error("reactor task queue is full or stopped");
 }
 
-bool IoLoop::tryPost(std::function<void()> callback)
+bool IoLoop::tryPost(TaskCallback callback)
 {
     if (!impl_->tasks.tryPush(std::move(callback)))
         return false;
@@ -491,7 +491,7 @@ bool IoLoop::tryPost(std::function<void()> callback)
     return true;
 }
 
-void IoLoop::postControl(std::function<void()> callback)
+void IoLoop::postControl(TaskCallback callback)
 {
     if (!impl_->tasks.tryPush(std::move(callback), true))
         throw std::runtime_error("reactor control queue is full or stopped");
@@ -517,7 +517,7 @@ size_t IoLoop::pendingTasks() const
 uint64_t IoLoop::addTimer(std::chrono::milliseconds delay, TimerCallback callback)
 {
     const uint64_t id =
-        impl_->timers.tryAdd(sched::BasicTimerHeap<std::function<void()>>::after(delay), std::move(callback));
+        impl_->timers.tryAdd(sched::BasicTimerHeap<TimerCallback>::after(delay), std::move(callback));
     if (!id)
         throw std::runtime_error("reactor timer capacity exhausted");
 
@@ -532,7 +532,7 @@ void IoLoop::cancelTimer(uint64_t id)
 
 bool IoLoop::refreshTimer(uint64_t id, std::chrono::milliseconds delay)
 {
-    if (!impl_->timers.refresh(id, sched::BasicTimerHeap<std::function<void()>>::after(delay)))
+    if (!impl_->timers.refresh(id, sched::BasicTimerHeap<TimerCallback>::after(delay)))
         return false;
 
     impl_->wakeUp();

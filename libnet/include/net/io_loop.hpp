@@ -4,11 +4,15 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 
+#include "base/inline_function.hpp"
 #include "sys/net.hpp"
 
 // libnet: proactor-style async I/O interface (moved from libhttp). On Linux this is implemented on top
@@ -34,7 +38,33 @@ struct IoResult
 };
 
 using IoCallback = std::function<void(IoResult)>;
-using TimerCallback = std::function<void()>;
+// What a loop runs once. A callable of up to 64 bytes that moves without throwing is kept in place, with no allocation; any
+// other in a block of its own.
+class TaskCallback
+{
+public:
+    TaskCallback() noexcept = default;
+    TaskCallback(std::nullptr_t) noexcept {}
+    template <class F, class D = std::decay_t<F>,
+              class = std::enable_if_t<!std::is_same_v<D, TaskCallback> && std::is_invocable_v<D&>>>
+    TaskCallback(F&& f)  // NOLINT: implicit on purpose, like std::function
+    {
+        if constexpr (std::is_constructible_v<bool, D&>)
+            if (!static_cast<bool>(f))  // an empty std::function
+                return;
+        if constexpr (sizeof(D) <= kInline && alignof(D) <= alignof(std::max_align_t) && std::is_nothrow_move_constructible_v<D>)
+            call_ = [f = D(std::forward<F>(f))]() mutable { f(); };
+        else
+            call_ = [f = std::make_unique<D>(std::forward<F>(f))] { (*f)(); };
+    }
+    explicit operator bool() const noexcept { return static_cast<bool>(call_); }
+    void operator()() { call_(); }
+
+private:
+    static constexpr std::size_t kInline = 64;
+    base::InlineFunction<void(), kInline> call_;
+};
+using TimerCallback = TaskCallback;
 using AcceptCallback = std::function<void(socket_t)>;
 
 class TcpConnection;
@@ -70,9 +100,9 @@ public:
     std::chrono::steady_clock::time_point now() const;
 
     // Thread-safe, bounded scheduling on this loop. post throws on full/stopped
-    // queues; tryPost returns false. Callable targets may allocate independently.
-    void post(std::function<void()> callback);
-    bool tryPost(std::function<void()> callback);
+    // queues; tryPost returns false.
+    void post(TaskCallback callback);
+    bool tryPost(TaskCallback callback);
     size_t failedTasks() const;
     // Tasks refused because the queue was full, and tasks waiting now.
     size_t rejectedTasks() const;
@@ -97,7 +127,7 @@ public:
     void setSpin(unsigned microseconds);
 
     // Reserved lane that stays available when the normal task queue is full (stop, close, timers of a shutdown).
-    void postControl(std::function<void()> callback);
+    void postControl(TaskCallback callback);
 
 #if defined(_WIN32)
     // Windows: what a caller uses where the epoll backend has FdWatcher. `handle` (opened for overlapped I/O: a pipe,

@@ -140,14 +140,20 @@ struct IoLoop::Impl
     // True only while the loop thread is, or is about to be, blocked on the
     // port: the one state in which a poster has to queue a wakeup packet.
     std::atomic<bool> sleeping{false};
-    std::unique_ptr<unsigned char[]> receiveBuffer{new unsigned char[kReceiveBufferBytes]};
+    std::unique_ptr<unsigned char[]> receiveBuffer;  // made by the first read into it
+    unsigned char* receiveSpace()
+    {
+        if (!receiveBuffer)
+            receiveBuffer.reset(new unsigned char[kReceiveBufferBytes]);
+        return receiveBuffer.get();
+    }
     std::thread::id loopThreadId;
     uint64_t iteration = 0;
     std::chrono::steady_clock::time_point roundStart = std::chrono::steady_clock::now();
 
-    sched::BasicTaskQueue<std::function<void()>> tasks;
+    sched::BasicTaskQueue<TaskCallback> tasks;
 
-    sched::BasicTimerHeap<std::function<void()>> timers;
+    sched::BasicTimerHeap<TimerCallback> timers;
 
     // A loop that is awake sees what was just queued when it next checks,
     // which it does right before it sleeps; only a sleeping one needs the
@@ -167,7 +173,7 @@ struct IoLoop::Impl
             return INFINITE;
 
         // -1 (no timer armed) is INFINITE.
-        return static_cast<DWORD>(timers.waitMilliseconds(sched::BasicTimerHeap<std::function<void()>>::Clock::now()));
+        return static_cast<DWORD>(timers.waitMilliseconds(sched::BasicTimerHeap<TimerCallback>::Clock::now()));
     }
 
     void fireExpiredTimers()
@@ -177,7 +183,7 @@ struct IoLoop::Impl
 
         for (size_t fired = 0; fired < timers.capacity(); ++fired) {
             TimerCallback callback;
-            if (!timers.popDue(sched::BasicTimerHeap<std::function<void()>>::Clock::now(), callback))
+            if (!timers.popDue(sched::BasicTimerHeap<TimerCallback>::Clock::now(), callback))
                 break;
 
             try {
@@ -336,13 +342,13 @@ void IoLoop::stop()
     impl_->wakeUp();
 }
 
-void IoLoop::post(std::function<void()> callback)
+void IoLoop::post(TaskCallback callback)
 {
     if (!tryPost(std::move(callback)))
         throw std::runtime_error("reactor task queue is full or stopped");
 }
 
-bool IoLoop::tryPost(std::function<void()> callback)
+bool IoLoop::tryPost(TaskCallback callback)
 {
     if (!impl_->tasks.tryPush(std::move(callback)))
         return false;
@@ -351,7 +357,7 @@ bool IoLoop::tryPost(std::function<void()> callback)
     return true;
 }
 
-void IoLoop::postControl(std::function<void()> callback)
+void IoLoop::postControl(TaskCallback callback)
 {
     if (!impl_->tasks.tryPush(std::move(callback), true))
         throw std::runtime_error("reactor control queue is full or stopped");
@@ -391,7 +397,7 @@ size_t IoLoop::pendingTasks() const
 uint64_t IoLoop::addTimer(std::chrono::milliseconds delay, TimerCallback callback)
 {
     const uint64_t id =
-        impl_->timers.tryAdd(sched::BasicTimerHeap<std::function<void()>>::after(delay), std::move(callback));
+        impl_->timers.tryAdd(sched::BasicTimerHeap<TimerCallback>::after(delay), std::move(callback));
     if (!id)
         throw std::runtime_error("reactor timer capacity exhausted");
 
@@ -406,7 +412,7 @@ void IoLoop::cancelTimer(uint64_t id)
 
 bool IoLoop::refreshTimer(uint64_t id, std::chrono::milliseconds delay)
 {
-    if (!impl_->timers.refresh(id, sched::BasicTimerHeap<std::function<void()>>::after(delay)))
+    if (!impl_->timers.refresh(id, sched::BasicTimerHeap<TimerCallback>::after(delay)))
         return false;
 
     impl_->wakeUp();
@@ -532,7 +538,7 @@ struct TcpConnection::Impl : IocpHandler, std::enable_shared_from_this<TcpConnec
             }
             if (!readCallback)
                 return;  // closed meanwhile: the callback was answered then, and the caller's buffer is no longer ours to write
-            unsigned char* data = callerReadBuffer ? callerReadBuffer : loop.impl()->receiveBuffer.get();
+            unsigned char* data = callerReadBuffer ? callerReadBuffer : loop.impl()->receiveSpace();
             const size_t capacity = callerReadBuffer ? pendingReadCap : kReceiveBufferBytes;
             const int received = ::recv(fd, reinterpret_cast<char*>(data),
                                         static_cast<int>(std::min<size_t>(capacity, INT_MAX)), 0);
