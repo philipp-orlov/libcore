@@ -93,6 +93,9 @@ public:
     // pages. Returns the bytes given back.
     std::size_t trimPages() noexcept;
 
+    // Gives the blocks in this thread's caches, of every pool, back to the shared lists: for a thread about to sleep.
+    static void flushAllThisThread() noexcept;
+
     std::size_t blockBytes() const noexcept { return blockBytes_; }
     std::size_t blocksPerSlab() const noexcept { return blocksPerSlab_; }
     bool owns(const void* p) const noexcept;

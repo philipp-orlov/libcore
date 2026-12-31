@@ -117,7 +117,12 @@ SizeClassPool::SizeClassPool(PoolOptions options) : options_(std::move(options))
                 so.scrubOnRelease = options_.scrubOnRelease;
                 so.verifyBlocks = options_.verifyBlocks;
                 so.hooks = options_.hooks;
-                so.threadCacheBlocks = options_.threadCacheBlocks;
+                unsigned cached = options_.threadCacheBlocks;
+                if (so.blockBytes < options_.threadCacheMinBytes)
+                    cached = 0;
+                else if (options_.threadCacheMaxBytes != 0)
+                    cached = static_cast<unsigned>(std::min<std::size_t>(cached, options_.threadCacheMaxBytes / so.blockBytes));
+                so.threadCacheBlocks = cached;
                 so.sharedMapped = &mapped_;
                 so.source = slabSource_.get();
                 so.registry = static_cast<std::atomic<std::uintptr_t>*>(registries_) + built * registryEntries;

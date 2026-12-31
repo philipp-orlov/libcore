@@ -214,6 +214,21 @@ SlabPool::~SlabPool() {
         sys::vmUnmap(registry_, registryBytes_);
 }
 
+void SlabPool::flushAllThisThread() noexcept {
+    if (t_cacheGone)
+        return;
+    std::lock_guard<std::mutex> g(cacheMutex());   // no pool goes while its blocks are handed back
+    for (ThreadSlot& s : t_cache.slots) {
+        if (!s.pool || s.count == 0)
+            continue;
+        if (!s.dead.load(std::memory_order_acquire)) {
+            s.pool->sampleInUse(s);
+            s.pool->pushToShard(s.items, s.count);
+        }
+        s.count = 0;
+    }
+}
+
 unsigned SlabPool::shardIndex() const noexcept { return threadId() % shardCount_; }
 
 SlabPool::Slab* SlabPool::slabOf(const void* p) const noexcept {

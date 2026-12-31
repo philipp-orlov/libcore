@@ -452,3 +452,23 @@ TEST(largeBlockOfAnotherPoolIsMisuse) {
 }
 
 int main() { return tst::runAll("size_class_pool"); }
+
+// Classes outside the thread cache's sizes use the shared lists, and a flush gives a thread's cached blocks back.
+TEST(threadCacheSizesAndFlush) {
+    mem::PoolOptions o;
+    o.threadCacheBlocks = 8;
+    o.threadCacheMinBytes = 512;
+    o.threadCacheMaxBytes = 4096;
+    o.shards = 1;
+    mem::SizeClassPool pool(o);
+    for (const std::size_t bytes : {std::size_t{256}, std::size_t{1024}, std::size_t{8192}}) {
+        void* first = pool.acquire(bytes).data;
+        pool.release({first, bytes});
+        mem::SlabPool::flushAllThisThread();
+        const auto again = pool.acquire(bytes);
+        CHECK(again.data != nullptr);
+        pool.release(again);
+    }
+    mem::SlabPool::flushAllThisThread();
+    CHECK_EQ(pool.stats().blocksInUse, std::uint64_t{0});
+}
