@@ -18,6 +18,8 @@
 #endif
 #include <psapi.h>
 
+#include <malloc.h>
+
 namespace sys {
 
 std::size_t residentBytes() noexcept {
@@ -55,9 +57,12 @@ std::uint64_t wallNs() noexcept {
     return (hundredNs - kEpochDifference) * 100ull;
 }
 
-// There is no glibc arena to tune or trim here.
+// There is no glibc arena to tune here.
 void tuneAllocator(const AllocatorTuning&) noexcept {}
-void trimHeap() noexcept {}
+void trimHeap() noexcept {
+    ::_heapmin();
+    ::HeapCompact(::GetProcessHeap(), 0);
+}
 
 }  // namespace sys
 
@@ -77,6 +82,7 @@ void trimHeap() noexcept {}
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #endif
 
 namespace sys {
@@ -145,6 +151,8 @@ void tuneAllocator(const AllocatorTuning& t) noexcept {
 void trimHeap() noexcept {
 #if defined(__GLIBC__)
     malloc_trim(0);
+#elif defined(__APPLE__)
+    ::malloc_zone_pressure_relief(nullptr, 0);
 #endif
 }
 

@@ -27,7 +27,8 @@ struct AllocatorTuning {
 };
 void tuneAllocator(const AllocatorTuning& tuning = {}) noexcept;
 
-// Returns unused heap memory to the OS (glibc malloc_trim(0)); a no-op elsewhere.
+// Returns unused heap memory to the OS (glibc: malloc_trim(0), macOS: malloc_zone_pressure_relief,
+// Windows: the CRT heap and the process heap); a no-op elsewhere.
 void trimHeap() noexcept;
 
 }  // namespace sys
