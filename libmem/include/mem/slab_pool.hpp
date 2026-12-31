@@ -37,12 +37,17 @@ public:
     std::size_t slabBytes() const noexcept { return slabBytes_; }
     // Zero-filled memory of slabBytes(), aligned to slabBytes(), or nullptr when the OS refuses.
     void* take() noexcept;
+    // A slab that nothing uses any more: its pages go back to the OS, and take() hands it out again (not zero-filled
+    // where the OS keeps what a discarded page had).
+    void give(void* slab) noexcept;
 
 private:
     const std::size_t slabBytes_;
     std::mutex mu_;
     unsigned char* at_ = nullptr;
     unsigned char* end_ = nullptr;
+    void** free_ = nullptr;        // the slabs given back, in a mapping of their own (no malloc)
+    std::size_t freeCount_ = 0, freeRoom_ = 0, freeBytes_ = 0;
 };
 
 struct SlabPoolOptions {
@@ -90,8 +95,12 @@ public:
     // call, the pages that hold only free blocks go back to the OS. Their blocks leave the shared lists (the lists are
     // made again of the others, whose blocks hold them) and are handed out again, zero-filled, before a slab is mapped.
     // The lists are taken out meanwhile (no shard lock is held across a syscall). Blocks in thread caches keep their
-    // pages. Returns the bytes given back.
+    // pages. A slab of any block size with every block it handed out free again leaves the pool whole (to the
+    // SlabSource, or unmapped), unless the pool is sealed. Returns the bytes given back.
     std::size_t trimPages() noexcept;
+
+    // Gives the blocks in this thread's caches, of every pool, back to the shared lists: for a thread about to sleep.
+    static void flushAllThisThread() noexcept;
 
     std::size_t blockBytes() const noexcept { return blockBytes_; }
     std::size_t blocksPerSlab() const noexcept { return blocksPerSlab_; }
@@ -121,6 +130,8 @@ private:
 
     Slab* slabOf(const void* p) const noexcept;
     bool registryInsert(Slab* s) noexcept;
+    void registryErase(const Slab* s) noexcept;    // growMu_ held
+    bool unused(Slab* s) noexcept;                 // trimPages: every block handed out is free; no more are carved then
     Slab* mapSlab() noexcept;
     void* takeFromCarve(Shard& sh) noexcept;       // sh.mu held
     void* steal(unsigned self, bool blocking) noexcept;

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
+#include "mem/size_class_pool.hpp"
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -53,6 +54,24 @@ TEST(blocksAreAlignedDistinctAndReusable) {
     for (int i = 0; i < 1000; ++i)
         CHECK(pool.tryAcquire() != nullptr);   // all served from the free lists
     CHECK_EQ(pool.stats().mapCalls, mapsBefore);
+}
+
+TEST(freeBlocksOfAPageGiveEveryPageBack) {
+    SlabPoolOptions o;
+    o.blockBytes = sys::pageSize();
+    o.slabBytes = 128 * sys::pageSize();
+    o.threadCacheBlocks = 0;
+    SlabPool pool(o);
+    std::vector<void*> blocks;
+    for (int i = 0; i < 64; ++i) {
+        blocks.push_back(pool.tryAcquire());
+        CHECK(blocks.back() != nullptr);
+        CHECK_EQ(reinterpret_cast<std::uintptr_t>(blocks.back()) % sys::pageSize(), 0u);
+    }
+    for (void* p : blocks)
+        CHECK(pool.release(p));
+    CHECK_EQ(pool.stats().blocksInUse, 0u);
+    CHECK(pool.trimFree() >= 63 * sys::pageSize());
 }
 
 TEST(blocksUnderSixtyFourBytes) {
@@ -416,4 +435,37 @@ TEST(trimPagesWhileOtherThreadsAllocate) {
     trimmer.join();
     CHECK_EQ(bad.load(), 0);
     CHECK_EQ(g_misuse.load(), misuseBefore);
+}
+
+// Slabs whose blocks are all free leave their class, and the next class takes them from the source.
+TEST(emptySlabsPassToAnotherSizeClass) {
+    mem::PoolOptions o;
+    o.classes = mem::ClassTable::pow2(256, std::size_t{1} << 20);
+    o.smallLimit = 4096;
+    o.slabBytes = std::size_t{64} << 10;
+    o.threadCacheBlocks = 0;
+    mem::SizeClassPool pool(o);
+    for (int round = 0; round < 3; ++round) {
+        std::set<std::uintptr_t> slabs;
+        std::vector<mem::SizeClassPool::Block> blocks;
+        for (const std::size_t bytes : {std::size_t{256}, std::size_t{4096}}) {
+            for (int i = 0; i < 2000 * 256 / static_cast<int>(bytes); ++i) {
+                blocks.push_back(pool.acquire(bytes));
+                std::memset(blocks.back().data, 0x5A, bytes);
+                const auto slab = reinterpret_cast<std::uintptr_t>(blocks.back().data) & ~(o.slabBytes - 1);
+                if (bytes == 256)
+                    slabs.insert(slab);
+            }
+            std::size_t shared = 0;
+            for (const auto& b : blocks)
+                shared += slabs.count(reinterpret_cast<std::uintptr_t>(b.data) & ~(o.slabBytes - 1));
+            if (bytes == 4096)
+                CHECK(shared > 0);
+            for (const auto& b : blocks)
+                pool.release(b);
+            blocks.clear();
+            pool.trim(true);
+        }
+    }
+    CHECK_EQ(pool.stats().blocksInUse, std::uint64_t{0});
 }

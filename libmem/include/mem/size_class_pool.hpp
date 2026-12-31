@@ -29,6 +29,8 @@ struct PoolOptions {
     std::size_t slabBytes = std::size_t{256} << 10;       // >= 16 x the largest small class
     unsigned shards = 16;
     unsigned threadCacheBlocks = 8;                        // per thread and small class; 0 = off (max 32)
+    std::size_t threadCacheMinBytes = 0;                   // no thread cache for a class of blocks smaller than this
+    std::size_t threadCacheMaxBytes = 0;                   // 0 = no limit; else bytes a thread caches per class
     std::size_t maxSlabsPerClass = 1024;
     std::size_t maxLargeBlocks = 4096;                     // live + idle large mappings, hard cap
     std::size_t maxBytes = 0;                              // 0 = unlimited quota on mapped bytes
@@ -69,7 +71,7 @@ public:
 
     void prewarm(std::size_t cls, std::size_t blocks) noexcept;
     void seal() noexcept;                           // no new mappings; borrow-or-refuse from now on
-    void trim() noexcept;                           // age out idle large blocks now (pages go back, mappings stay)
+    void trim(bool forcePages = false) noexcept;    // age out idle large blocks now (pages go back, mappings stay)
     void releaseIdleLarge() noexcept;               // unmap every idle large block; small slabs stay
     Stats stats() const noexcept;
     // Bytes held by idle large blocks only (the small classes' free blocks are not counted).

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "deflate.hpp"
+#include "base/platform.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,7 +44,7 @@ inline std::size_t matchLength(const std::uint8_t* a, const std::uint8_t* b, std
 {
     std::size_t n = 0;
     for (; n + 8 <= most; n += 8)
-        if (const std::uint64_t d = load64(a + n) ^ load64(b + n)) [[likely]]
+        if (const std::uint64_t d = load64(a + n) ^ load64(b + n); BASE_LIKELY(d))
             return n + sameBytes(d);
     while (n < most && a[n] == b[n])
         ++n;
@@ -542,7 +543,7 @@ std::size_t Deflater::run() noexcept
             // Data that has no matches (compressed already, say) is stepped over faster and faster.
             const std::size_t skip = std::min((at - written) >> 6, std::min<std::size_t>(32, hashEnd - at - 1));
             ++litFreq[base[at++]];
-            if (skip) [[unlikely]]
+            if (BASE_UNLIKELY(skip))
                 literals(skip);
             continue;
         }
@@ -705,15 +706,15 @@ std::size_t Walker::skip(const std::uint8_t* data, std::size_t at, std::size_t e
         next += (63 - count) >> 3;
         count |= 56;
         std::uint32_t e = run[held & ((1u << kRunBits) - 1)];
-        if (e & kLong) [[unlikely]]
+        if (BASE_UNLIKELY(e & kLong))
             e = litLen[held & litMask];
         // (Both ways are the same instructions: whether a match comes is as good as random.)
         const unsigned l = e & 0xFF, d = dist[held >> l & distMask], all = l + (e & kMatch ? d : 0);
         held >>= all;
         count -= all;
-        if (e & kStop) [[unlikely]]
+        if (BASE_UNLIKELY(e & kStop))
             break;
-        if (next > stop) [[unlikely]]
+        if (BASE_UNLIKELY(next > stop))
             return 0;
     }
     const std::size_t to = 8 * std::size_t(next - data) - count;

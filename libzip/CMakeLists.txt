@@ -8,7 +8,7 @@ add_library(core::zip ALIAS core_zip)
 target_include_directories(core_zip PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(core_zip PUBLIC cxx_std_17)
 find_package(Threads REQUIRED)
-target_link_libraries(core_zip PRIVATE ZLIB::ZLIB Threads::Threads)
+target_link_libraries(core_zip PRIVATE core::base ZLIB::ZLIB Threads::Threads)
 # Zstandard, when the system has it: the static library first, as for Brotli below (a signed application with the
 # hardened runtime cannot load a shared library of another signer).
 find_path(ZSTD_INCLUDE_DIR zstd.h)
