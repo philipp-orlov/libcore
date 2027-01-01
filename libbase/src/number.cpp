@@ -23,6 +23,10 @@
 
 #include "base/classic_locale.hpp"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 namespace base {
 
 namespace {
@@ -121,13 +125,20 @@ constexpr int kLeastPow10 = -292;
 constexpr Pow10 kPow10[] = {
 #include "pow10_128.inc"
 };
-__extension__ typedef unsigned __int128 U128;
 
 /// The upper 64 bits of g * c / 2^64, with the last bit set when anything below them is not zero.
 inline std::uint64_t roundToOdd(const Pow10& g, std::uint64_t c) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+    const std::uint64_t carry = __umulh(g.low, c);
+    const std::uint64_t low = g.high * c + carry;
+    const std::uint64_t high = __umulh(g.high, c) + (low < carry);
+    return high | (low > 1);
+#else
+    __extension__ typedef unsigned __int128 U128;
     const U128 low = static_cast<U128>(g.low) * c;
     const U128 y = static_cast<U128>(g.high) * c + (low >> 64);
     return static_cast<std::uint64_t>(y >> 64) | (static_cast<std::uint64_t>(y) > 1);
+#endif
 }
 inline int floorLog10Pow2(int e) noexcept { return (e * 1262611) >> 22; }
 inline int floorLog2Pow10(int e) noexcept { return (e * 1741647) >> 19; }
