@@ -227,10 +227,11 @@ void vmPrefault(void* p, std::size_t bytes) noexcept {
     if (::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_POPULATE_WRITE) == 0)
         return;
 #endif
-    const auto* bytesIn = static_cast<const volatile unsigned char*>(p);
-    for (std::size_t off = 0; off < bytes; off += pageSize())
-        (void)bytesIn[off];
-    (void)bytesIn[bytes - 1];
+    auto* bytesOut = static_cast<std::uint8_t*>(p);
+    const std::size_t page = pageSize();
+    for (std::size_t off = 0; off < bytes; off += page)
+        __atomic_fetch_or(bytesOut + off, std::uint8_t{0}, __ATOMIC_RELAXED);
+    __atomic_fetch_or(bytesOut + (bytes - 1), std::uint8_t{0}, __ATOMIC_RELAXED);
 }
 
 bool vmLock(void* p, std::size_t bytes) noexcept { return ::mlock(p, bytes) == 0; }
